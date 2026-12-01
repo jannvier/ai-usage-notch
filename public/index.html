@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-usage-notch — 맥북 노치에서 AI 사용량 보기</title>
+<meta name="description" content="맥북 노치에 마우스를 올리면 Claude, ChatGPT, Gemini 사용량이 펼쳐지는 무료 오픈소스 맥 앱">
+<style>
+  :root { color-scheme: dark; --bg:#0b0b0d; --fg:#f2f2f4; --dim:#9a9aa3; --line:#232328; --accent:#d97757; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 0 24px 80px; }
+
+  /* 노치 데모 */
+  .stage { position: relative; height: 260px; display:flex; justify-content:center; }
+  .island { position:absolute; top:0; background:#000; border-radius: 0 0 14px 14px;
+            width:190px; height:34px; transition: all .45s cubic-bezier(.3,1.4,.5,1); overflow:hidden;
+            box-shadow: 0 0 0 1px #1a1a1f; cursor:pointer; }
+  .island:hover { width:430px; height:84px; border-radius:0 0 24px 24px; }
+  .island.open { width:640px; max-width:calc(100vw - 32px); height:220px; border-radius:0 0 32px 32px; }
+  .row { position:absolute; top:44px; left:18px; right:18px; display:flex; gap:14px; opacity:0; transition:opacity .25s; }
+  .island:hover .row.mini, .island.open .row.full { opacity:1; }
+  .island.open .row.mini { opacity:0; }
+  .g { display:flex; align-items:center; gap:6px; font-size:12px; }
+  .ring { width:18px; height:18px; border-radius:50%;
+          background: conic-gradient(var(--c) calc(var(--p)*1%), #2a2a30 0); -webkit-mask: radial-gradient(circle, transparent 5px, #000 6px); }
+  .card { flex:1; background:#ffffff12; border-radius:14px; padding:10px; font-size:11px; color:var(--dim); }
+  .card b { color:var(--fg); font-size:12px; display:block; margin-bottom:6px; }
+  .bar { height:4px; border-radius:2px; background:#ffffff1f; margin:3px 0 8px; overflow:hidden; }
+  .bar i { display:block; height:100%; border-radius:2px; }
+  .hint { position:absolute; top:150px; color:var(--dim); font-size:13px; }
+
+  h1 { font-size: 34px; line-height:1.25; margin: 8px 0 12px; letter-spacing:-0.02em; }
+  .lead { color:var(--dim); margin:0 0 28px; }
+  .cta { display:inline-flex; gap:10px; flex-wrap:wrap; }
+  .btn { display:inline-block; padding:12px 20px; border-radius:12px; text-decoration:none; font-weight:600; }
+  .btn.main { background:var(--fg); color:#000; }
+  .btn.sub { border:1px solid var(--line); color:var(--fg); }
+  .req { color:var(--dim); font-size:13px; margin-top:12px; }
+  h2 { font-size:20px; margin:48px 0 12px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--dim); font-weight:500; }
+  ol { padding-left: 20px; } li { margin: 6px 0; }
+  code { background:#ffffff14; padding:2px 6px; border-radius:6px; font-size:13px; }
+  pre { background:#ffffff0d; border:1px solid var(--line); padding:12px 14px; border-radius:10px; overflow-x:auto; }
+  footer { color:var(--dim); font-size:13px; margin-top:56px; border-top:1px solid var(--line); padding-top:20px; }
+  a { color: var(--fg); }
+</style>
+</head>
+<body>
+<main>
+  <div class="stage">
+    <div class="island" id="island" title="마우스를 올려보고 클릭해봐">
+      <div class="row mini">
+        <span class="g"><span class="ring" style="--p:29;--c:#4ade80"></span>Claude 29%</span>
+        <span class="g"><span class="ring" style="--p:4;--c:#4ade80"></span>ChatGPT 4%</span>
+        <span class="g"><span class="ring" style="--p:62;--c:#fb923c"></span>Gemini 62%</span>
+      </div>
+      <div class="row full">
+        <div class="card"><b>Claude · Pro</b>5시간 29%<div class="bar"><i style="width:29%;background:#4ade80"></i></div>주간 24%<div class="bar"><i style="width:24%;background:#4ade80"></i></div></div>
+        <div class="card"><b>ChatGPT · Plus</b>5시간 4%<div class="bar"><i style="width:4%;background:#4ade80"></i></div>주간 51%<div class="bar"><i style="width:51%;background:#fb923c"></i></div></div>
+        <div class="card"><b>Gemini · Pro</b>5시간 62%<div class="bar"><i style="width:62%;background:#fb923c"></i></div>주간 86%<div class="bar"><i style="width:86%;background:#f87171"></i></div></div>
+      </div>
+    </div>
+    <div class="hint">↑ 노치에 마우스를 올리고, 클릭해봐</div>
+  </div>
+
+  <h1>맥북 노치에서<br>AI 사용량을 한눈에</h1>
+  <p class="lead">Claude · ChatGPT(Codex) · Gemini(Antigravity)의 5시간/주간 한도, 요금제, 초기화 시간을 실시간으로 보여주는 무료 오픈소스 맥 앱이에요.</p>
+  <div class="cta">
+    <a class="btn main" href="https://github.com/jannvier/ai-usage-notch/releases/latest/download/NotchIsland.zip">다운로드 (.zip)</a>
+    <a class="btn sub" href="https://github.com/jannvier/ai-usage-notch">GitHub에서 코드 보기</a>
+  </div>
+  <p class="req">macOS 26 이상 · 애플 실리콘(M1 이상) · MIT 라이선스</p>
+
+  <h2>설치</h2>
+  <ol>
+    <li>받은 zip을 풀고 <code>NotchIsland.app</code>을 응용 프로그램 폴더로 옮겨요.</li>
+    <li>처음 열 때 "확인되지 않은 개발자" 창이 떠요 (애플 공증을 안 받은 개인 앱이라서).<br>
+        <b>시스템 설정 → 개인정보 보호 및 보안 → "그래도 열기"</b>를 누르거나, 터미널에서 아래를 실행해요.
+      <pre><code>xattr -dr com.apple.quarantine /Applications/NotchIsland.app</code></pre></li>
+    <li>노치에 마우스를 올리고 클릭 → <b>⚙ 위젯 편집 → AI 서비스 관리</b>에서 볼 서비스를 골라요.</li>
+  </ol>
+
+  <h2>지원하는 서비스</h2>
+  <table>
+    <tr><th>서비스</th><th>보이는 정보</th><th>허용 창</th></tr>
+    <tr><td>Claude</td><td>요금제, 5시간·주간 한도 (Claude Code 로그인)</td><td>키체인 1번</td></tr>
+    <tr><td>ChatGPT</td><td>요금제, 5시간·주간 한도 (Codex 사용 기록)</td><td>없음</td></tr>
+    <tr><td>Gemini</td><td>요금제, 5시간·주간 한도 (Antigravity 실행 중)</td><td>없음</td></tr>
+    <tr><td>DeepSeek · OpenRouter · Kimi · SiliconFlow</td><td>API 잔액 (API 키 입력)</td><td>없음</td></tr>
+    <tr><td>직접 추가</td><td>사용량 API가 있는 아무 서비스</td><td>없음</td></tr>
+  </table>
+
+  <h2>개인정보</h2>
+  <p class="lead">모든 데이터는 내 맥 안에서만 읽고, 각 서비스에 직접 물어봐요. 이 앱이 따로 운영하는 서버는 없어요. API 키는 내 맥의 파일에만 저장돼요.</p>
+
+  <footer>
+    Claude, ChatGPT, Gemini 등은 각 회사의 상표이며 이 프로젝트는 그 회사들과 관계없는 개인 오픈소스예요.<br>
+    <a href="https://github.com/jannvier/ai-usage-notch">github.com/jannvier/ai-usage-notch</a>
+  </footer>
+</main>
+<script>
+  // 데모: 클릭하면 풀 화면, 노치 밖으로 나가면 닫힘
+  const el = document.getElementById('island');
+  el.addEventListener('click', () => el.classList.add('open'));
+  el.addEventListener('mouseleave', () => el.classList.remove('open'));
+</script>
+</body>
+</html>
