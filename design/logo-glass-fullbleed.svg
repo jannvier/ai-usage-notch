@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="100 100 824 824">
+  <defs>
+    <!-- 유리판 -->
+    <!-- 어두운 리퀴드 글래스 -->
+    <linearGradient id="glass" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#4A4F5C" stop-opacity="0.92"/>
+      <stop offset="0.5" stop-color="#262A33" stop-opacity="0.90"/>
+      <stop offset="1" stop-color="#121419" stop-opacity="0.92"/>
+    </linearGradient>
+    <radialGradient id="tint" cx="0.5" cy="0.9" r="0.7">
+      <stop offset="0" stop-color="#5AA8FF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#5AA8FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.75"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 무지개 -->
+    <linearGradient id="r1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FF7A59"/><stop offset="0.5" stop-color="#FF9B6E"/><stop offset="1" stop-color="#FF7A59"/>
+    </linearGradient>
+    <linearGradient id="r2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFBE2E"/><stop offset="0.5" stop-color="#FFD769"/><stop offset="1" stop-color="#FFBE2E"/>
+    </linearGradient>
+    <linearGradient id="r3" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2FC07F"/><stop offset="0.5" stop-color="#5EDCA2"/><stop offset="1" stop-color="#2FC07F"/>
+    </linearGradient>
+
+    <!-- 섬 -->
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5AB8FF" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#1E7BEA" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="sand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE9AE"/>
+      <stop offset="1" stop-color="#F2BC5C"/>
+    </linearGradient>
+    <linearGradient id="trunk" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#9A6238"/><stop offset="0.5" stop-color="#C38A57"/><stop offset="1" stop-color="#8A552F"/>
+    </linearGradient>
+    <linearGradient id="leafA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5EE29A"/><stop offset="1" stop-color="#1FA866"/>
+    </linearGradient>
+    <linearGradient id="leafB" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7BEDB0"/><stop offset="1" stop-color="#2DBB76"/>
+    </linearGradient>
+
+    <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="0"/></clipPath>
+  </defs>
+
+  <!-- ── 리퀴드 글래스 판 ── -->
+  <rect x="100" y="100" width="824" height="824" rx="0" fill="url(#glass)"/>
+  <g clip-path="url(#sq)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#tint)"/>
+    <!-- 위쪽 광택 -->
+    <path d="M 100 100 H 924 V 330 C 760 390, 264 390, 100 330 Z" fill="url(#gloss)" opacity="0.55"/>
+  </g>
+
+  <!-- ── 무지개 (사용량 게이지 3줄) ── -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M 176 668 A 336 336 0 0 1 848 668" stroke="url(#r1)" stroke-width="62"/>
+    <path d="M 248 668 A 264 264 0 0 1 776 668" stroke="url(#r2)" stroke-width="62"/>
+    <path d="M 320 668 A 192 192 0 0 1 704 668" stroke="url(#r3)" stroke-width="62"/>
+    <!-- 띠 위쪽 하이라이트 (애플식 광택) -->
+    <path d="M 160 668 A 352 352 0 0 1 864 668" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="10"/>
+    <path d="M 232 668 A 280 280 0 0 1 792 668" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="10"/>
+    <path d="M 304 668 A 208 208 0 0 1 720 668" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="10"/>
+  </g>
+
+  <!-- ── 섬 ── -->
+  <!-- 그림자 -->
+  <ellipse cx="512" cy="742" rx="330" ry="40" fill="#000000" opacity="0.30"/>
+  <!-- 물웅덩이 -->
+  <ellipse cx="512" cy="704" rx="318" ry="58" fill="url(#water)"/>
+  <ellipse cx="512" cy="690" rx="300" ry="34" fill="#FFFFFF" opacity="0.18"/>
+  <!-- 모래 -->
+  <path d="M 300 700 C 316 588, 708 588, 724 700 Z" fill="url(#sand)"/>
+  <path d="M 352 640 C 400 610, 520 600, 600 612" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" opacity="0.55"/>
+
+  <!-- 야자수 -->
+  <path d="M 586 660 C 580 590, 596 520, 640 446" fill="none" stroke="url(#trunk)" stroke-width="34" stroke-linecap="round"/>
+  <path d="M 594 650 C 590 590, 604 528, 644 458" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" opacity="0.30"/>
+  <g>
+    <path d="M 640 446 C 590 386, 512 392, 470 438 C 540 428, 594 436, 640 446 Z" fill="url(#leafA)"/>
+    <path d="M 640 446 C 700 386, 782 398, 812 452 C 742 430, 690 432, 640 446 Z" fill="url(#leafA)"/>
+    <path d="M 640 446 C 616 370, 652 316, 704 300 C 676 352, 658 394, 640 446 Z" fill="url(#leafB)"/>
+    <path d="M 640 446 C 590 426, 538 462, 522 524 C 568 482, 602 462, 640 446 Z" fill="url(#leafB)"/>
+    <path d="M 640 446 C 704 440, 748 480, 756 538 C 716 492, 680 466, 640 446 Z" fill="url(#leafB)"/>
+    <!-- 잎 광택 -->
+    <path d="M 506 430 C 552 414, 600 420, 632 438" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" opacity="0.45"/>
+    <path d="M 650 438 C 690 410, 742 414, 784 440" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" opacity="0.45"/>
+  </g>
+  <circle cx="626" cy="460" r="14" fill="#7A4A2A"/>
+  <circle cx="654" cy="464" r="13" fill="#8A552F"/>
+  <circle cx="622" cy="455" r="4" fill="#FFFFFF" opacity="0.5"/>
+
+  <!-- ── 유리 테두리 (빛 반사) ── -->
+</svg>

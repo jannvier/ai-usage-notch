@@ -694,7 +694,15 @@ final class IslandModel: ObservableObject {
     }
 
     // 앱 바로가기
+    // 노치 섬보다 한 층 위 — 다른 창이 섬에 가려지지 않게
+    static let aboveIsland = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+    private var openPanel: NSOpenPanel?
+
     func pickApps() {
+        // 1) 섬을 먼저 닫고  2) 앱을 멈추지 않는 방식(begin)으로  3) 섬보다 위층에 띄움
+        stage = .closed
+        editing = false
+        if let p = openPanel { p.makeKeyAndOrderFront(nil); return }   // 이미 열려 있으면 앞으로
         NSApp.activate(ignoringOtherApps: true)
         let p = NSOpenPanel()
         p.allowedContentTypes = [.application]
@@ -702,8 +710,14 @@ final class IslandModel: ObservableObject {
         p.canChooseDirectories = false
         p.directoryURL = URL(fileURLWithPath: "/Applications")
         p.prompt = "노치에 추가"
-        if p.runModal() == .OK {
-            for u in p.urls where !apps.contains(u.path) { apps.append(u.path) }
+        p.level = Self.aboveIsland
+        openPanel = p
+        p.begin { [weak self] resp in
+            guard let self else { return }
+            if resp == .OK {
+                for u in p.urls where !self.apps.contains(u.path) { self.apps.append(u.path) }
+            }
+            self.openPanel = nil
         }
     }
 
@@ -752,6 +766,8 @@ final class IslandModel: ObservableObject {
 
     // 설정 창
     func openSettings() {
+        stage = .closed        // 섬이 설정 창을 가리지 않게 먼저 닫기
+        editing = false
         SettingsWindow.show(model: self)
     }
 
@@ -1273,7 +1289,7 @@ struct EditView: View {
             Divider().overlay(.white.opacity(0.15))
             HStack(spacing: 10) {
                 Image(systemName: "drop.halffull").frame(width: 20)
-                Text("리퀴드 글래스").font(.system(size: 12, weight: .medium))
+                Text("Liquid Glass").font(.system(size: 12, weight: .medium))
                 Spacer()
                 Toggle("", isOn: $model.glassOn)
                     .toggleStyle(.switch).controlSize(.small).labelsHidden()
@@ -1311,7 +1327,7 @@ struct EditView: View {
         w.isReleasedWhenClosed = false
         w.contentView = NSHostingView(rootView: SettingsView(model: model))
         w.center()
-        w.level = .floating
+        w.level = IslandModel.aboveIsland
         w.makeKeyAndOrderFront(nil)
         window = w
     }
@@ -1357,7 +1373,7 @@ struct SettingsView: View {
             }
 
             Section("일반") {
-                Toggle("리퀴드 글래스", isOn: $model.glassOn)
+                Toggle("Liquid Glass", isOn: $model.glassOn)
                 Toggle("로그인 시 자동 실행", isOn: Binding(get: { model.loginEnabled }, set: { model.setLogin($0) }))
                 Text("API 키는 이 맥의 ~/Library/Application Support/NotchIsland/secrets.json 에만 저장돼 (나만 읽기 권한).")
                     .font(.caption).foregroundStyle(.secondary)
@@ -1450,8 +1466,16 @@ struct Equalizer: View {
 
 // MARK: - 창 + 마우스 감지
 
+// 섬은 키보드 초점을 절대 가져가지 않음 → 섬이 닫힌 뒤 원래 쓰던 앱에서 첫 클릭이 바로 먹힘
+// (글자 입력은 별도 설정 창에서 하니까 섬은 초점이 필요 없음)
 final class IslandPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+// 초점이 없는 창이어도 첫 클릭부터 버튼이 눌리게
+final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 @MainActor
@@ -1462,6 +1486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var screenFrame: NSRect = .zero
     let panelSize = CGSize(width: 720, height: 820)
     var lastSecond = 0
+    var tickCount = 0
     var watchers: [DirWatcher] = []
     var stickyFull: CGSize = .zero     // 이번에 펼쳐진 동안 가장 컸던 풀 화면 크기
 
@@ -1490,7 +1515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.level = .screenSaver
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.ignoresMouseEvents = true
-        let host = NSHostingView(rootView: IslandView(model: model, onQuit: { NSApp.terminate(nil) }))
+        let host = ClickThroughHostingView(rootView: IslandView(model: model, onQuit: { NSApp.terminate(nil) }))
         host.sizingOptions = []
         panel.contentView = host
         panel.orderFrontRegardless()
@@ -1510,6 +1535,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let s = debugStage {
             model.stage = s == "minimal" ? .minimal : .full
             Log.write("debug stage \(s) logos " + IslandModel.services.map { "\($0)=\(Logos.get($0) != nil)" }.joined(separator: " "))
+            if s == "picker" {
+                // 파일 선택 창 시험: 열고 3초 뒤 상태를 기록 (앱이 멈추지 않았는지 = 시계 갱신 횟수)
+                model.pickApps()
+                let before = tickCount
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self else { return }
+                    let picker = NSApp.windows.first { $0 is NSOpenPanel }
+                    Log.write("picker visible=\(picker?.isVisible ?? false) level=\(picker?.level.rawValue ?? -1) islandLevel=\(self.panel.level.rawValue) stage=\(self.model.stage) ticksIn3s=\(self.tickCount - before)")
+                    (picker as? NSOpenPanel)?.cancel(nil)
+                }
+            }
         }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
@@ -1536,6 +1572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func tick() {
+        tickCount += 1
         let m = NSEvent.mouseLocation
         let sec = Int(Date().timeIntervalSince1970)
         if sec != lastSecond {                // 화면 시계는 1초에 한 번만 갱신
@@ -1554,6 +1591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if debugStage != nil { panel.ignoresMouseEvents = true; return }   // 디버그: 단계 고정
+        if model.stage != .full { stickyFull = .zero }     // 코드로 닫았을 때도 기억한 크기 초기화
 
         switch model.stage {
         case .closed:
@@ -1571,6 +1609,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 model.stage = .closed
                 model.editing = false
                 stickyFull = .zero
+                // 혹시 이 앱이 앞으로 나와 있으면(설정·파일 창 없이) 원래 앱에 초점을 돌려줌
+                let otherWindowOpen = NSApp.windows.contains { $0.isVisible && $0 !== panel && $0.canBecomeKey }
+                if NSApp.isActive && !otherWindowOpen { NSApp.deactivate() }
             }
         }
         panel.ignoresMouseEvents = (model.stage == .closed)

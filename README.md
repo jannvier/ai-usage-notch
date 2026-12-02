@@ -1,3 +1,5 @@
+<img src="design/logo-glass.png" alt="Notch Island 아이콘" width="128">
+
 # ai-usage-notch (Notch Island)
 
 맥북 노치에 마우스를 올리면 **AI 사용량**이 펼쳐지는 작은 맥 앱이에요.

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#2A2A33"/><stop offset="1" stop-color="#0C0C10"/>
+  </linearGradient>
+  <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/><stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0"/>
+  </linearGradient>
+  <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+<g clip-path="url(#sq)">
+<path d="M 182 390.0 A 330 330 0 0 0 842 390.0" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="50" fill="none" stroke-linecap="round"/>
+<path d="M 182.0 390.0 A 330 330 0 0 0 722.3 644.3" stroke="#E8835F" stroke-width="50" fill="none" stroke-linecap="round"/>
+<path d="M 257 390.0 A 255 255 0 0 0 767 390.0" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="50" fill="none" stroke-linecap="round"/>
+<path d="M 257.0 390.0 A 255 255 0 0 0 480.0 643.0" stroke="#4FD1A1" stroke-width="50" fill="none" stroke-linecap="round"/>
+<path d="M 332 390.0 A 180 180 0 0 0 692 390.0" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="50" fill="none" stroke-linecap="round"/>
+<path d="M 332.0 390.0 A 180 180 0 0 0 674.9 466.6" stroke="#6E8DFF" stroke-width="50" fill="none" stroke-linecap="round"/>
+
+  <!-- 노치 -->
+  <path d="M 362 100 H 662 V 150 Q 662 196 616 196 H 408 Q 362 196 362 150 Z" fill="#000"/>
+  <circle cx="512" cy="146" r="11" fill="#1d1d26"/>
+  <rect x="100" y="100" width="824" height="824" fill="url(#shine)"/>
+</g>
+<rect x="100.5" y="100.5" width="823" height="823" rx="185.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.10"/>
+</svg>

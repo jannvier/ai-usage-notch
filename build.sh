@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP="NotchIsland"
-VERSION="0.1.0"
+VERSION="0.2.0"
 BUNDLE="build/$APP.app"
 
 rm -rf "$BUNDLE"
@@ -31,9 +31,23 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
 </dict>
 </plist>
 EOF
+
+# 앱 아이콘: design/AppIcon.icon (애플 Icon Composer 형식)을 컴파일
+#  → macOS 26이 회색 틀에 가두지 않고, 리퀴드 글래스 효과를 직접 입혀줌
+#  Xcode가 없으면 예전 방식(.icns)으로 대체
+if xcrun --find actool >/dev/null 2>&1; then
+  # actool은 상대 경로를 아이콘 폴더 기준으로 해석해서 절대 경로로 넘김
+  xcrun actool "$PWD/design/AppIcon.icon" --compile "$PWD/$BUNDLE/Contents/Resources" --platform macosx \
+    --minimum-deployment-target 26.0 --app-icon AppIcon \
+    --output-partial-info-plist "$PWD/build/icon-partial.plist" >/dev/null
+else
+  cp design/AppIcon.icns "$BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 # 3) 임시 서명 (애플 실리콘은 서명이 없으면 실행이 안 됨. 애플 공증은 안 된 상태)
 codesign --force --deep --sign - "$BUNDLE"
