@@ -147,13 +147,21 @@ enum ClaudeProvider {
         return data
     }
 
+    /// 내부 이름 → 화면 이름. 2026-10-30부터 Max 5x는 "Max", Max 20x는 "Ultra"로 이름이 바뀜
+    static func planName(_ raw: String) -> String? {
+        let s = raw.lowercased()
+        if s.contains("ultra") || (s.contains("max") && s.contains("20x")) { return "Ultra" }
+        if s.contains("max") { return "Max" }
+        if s.contains("pro") { return "Pro" }
+        if s.contains("team") { return "Team" }
+        if s.contains("enterprise") { return "Enterprise" }
+        if s.contains("free") { return "Free" }
+        return nil
+    }
+
     static func prettyPlan(sub: String?, tier: String?) -> String? {
         guard let sub else { return nil }
-        var name = sub.prefix(1).uppercased() + sub.dropFirst()
-        if let tier, let r = tier.range(of: #"\d+x"#, options: .regularExpression) {
-            name += " " + tier[r]
-        }
-        return name
+        return planName(sub + " " + (tier ?? "")) ?? (sub.prefix(1).uppercased() + sub.dropFirst())
     }
 
     // 키체인은 매번 읽지 않고 메모리에 기억해둔다 (자꾸 "허용?" 창이 뜨는 것 방지)
@@ -181,6 +189,35 @@ enum ClaudeProvider {
     // 토큰은 Claude Code CLI를 실행할 때만 갱신된다. 데스크톱 앱만 쓰면 만료된 채 남으므로,
     // 만료 직전에 CLI로 아주 짧은 질문(Haiku, "ok")을 보내서 CLI가 스스로 갱신·저장하게 한다. (20분에 최대 1번)
     static var lastCLIRefresh = Date.distantPast
+    static var backoffUntil = Date.distantPast
+    static var backoffSeconds: Double = 0
+    static var serverPlan: String?
+    static var profileFetchedAt = Date.distantPast
+
+    /// 서버 계정 정보에서 요금제 이름 (예: "Max", "Ultra"). 실패하면 nil → Claude Code에 저장된 값 사용
+    static func fetchPlan(token: String) async -> String? {
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/profile")!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.timeoutInterval = 10
+        guard let (d, resp) = try? await URLSession.shared.data(for: req) else { return nil }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200, let j = try? JSONSerialization.jsonObject(with: d) else {
+            Log.write("claude profile HTTP \(code)"); return nil
+        }
+        let tier = findKey("rate_limit_tier", in: j) as? String
+        let type = findKey("organization_type", in: j) as? String
+        let hasMax = findKey("has_claude_max", in: j) as? Bool
+        let hasPro = findKey("has_claude_pro", in: j) as? Bool
+        // 이메일·이름은 기록하지 않고 요금제 관련 값만 기록
+        Log.write("claude profile HTTP 200 tier=\(tier ?? "-") type=\(type ?? "-") max=\(hasMax.map(String.init) ?? "-") pro=\(hasPro.map(String.init) ?? "-")")
+        for raw in [tier, type].compactMap({ $0 }) {
+            if let name = planName(raw) { return name }
+        }
+        if hasMax == true { return "Max" }
+        if hasPro == true { return "Pro" }
+        return nil
+    }
 
     static func refreshViaCLI() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -217,10 +254,21 @@ enum ClaudeProvider {
             return u
         }
         let token = c.token
-        u.plan = c.plan
+        u.plan = serverPlan ?? c.plan
         if let exp = c.expires, exp < Date() {
             cred = nil
             u.error = "토큰 만료 · Claude Code 한 번 실행"; return u
+        }
+        // 서버가 "너무 자주 묻는다"(429)고 했으면 정한 시간까지 쉬기 (새로고침 버튼은 예외)
+        if Date() < backoffUntil {          // 새로고침 버튼도 서버 제한은 지킴
+            u.error = "서버 제한 · \(max(Int(backoffUntil.timeIntervalSinceNow / 60), 1))분 뒤 다시"
+            return u
+        }
+
+        // 요금제는 서버의 계정 정보에서 확인 (Claude Code에 저장된 값은 업그레이드해도 안 바뀔 수 있음)
+        if manual || Date().timeIntervalSince(profileFetchedAt) > 1800 {
+            profileFetchedAt = Date()
+            if let p = await fetchPlan(token: token) { serverPlan = p; u.plan = p }
         }
 
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
@@ -229,13 +277,23 @@ enum ClaudeProvider {
         req.timeoutInterval = 10
         do {
             let (d, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let body = String(data: d.prefix(600), encoding: .utf8) ?? ""
+            let http = resp as? HTTPURLResponse
+            let code = http?.statusCode ?? 0
+            let body = (String(data: d.prefix(600), encoding: .utf8) ?? "").replacingOccurrences(of: "\n", with: " ")
             Log.write("claude HTTP \(code) \(body)")
             if code == 401 { cred = nil }      // 토큰이 바뀌었으면 다음번에 다시 읽기
+            if code == 429 {
+                // 서버가 알려준 대기 시간이 있으면 따르고, 없으면 2분 → 4분 → 8분 … 최대 15분
+                let retryAfter = Double(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 0
+                backoffSeconds = max(retryAfter, backoffSeconds == 0 ? 120 : min(backoffSeconds * 2, 900))
+                backoffUntil = Date().addingTimeInterval(backoffSeconds)
+                Log.write("claude backoff \(Int(backoffSeconds))s (Retry-After: \(Int(retryAfter)))")
+                u.error = "서버 제한 · \(Int(backoffSeconds / 60))분 뒤 다시"; return u
+            }
             guard code == 200, let j = try JSONSerialization.jsonObject(with: d) as? [String: Any] else {
                 u.error = "응답 오류 \(code)"; return u
             }
+            backoffSeconds = 0
             func window(_ any: Any?) -> UsageWindow? {
                 guard let o = any as? [String: Any], let p = num(o["utilization"]) else { return nil }
                 return UsageWindow(usedPercent: p, resetsAt: parseISO(o["resets_at"] as? String))
@@ -724,12 +782,12 @@ final class IslandModel: ObservableObject {
     // AI 사용량 새로고침 — 서비스마다 따로, minInterval 안에 다시 부르면 건너뜀
     static let services = ["Claude", "ChatGPT", "Gemini"]
     private var inFlight: Set<String> = []
-    private var nextAllowed: [String: Date] = [:]
+    private var lastAttempt: [String: Date] = [:]     // 서비스별 마지막으로 물어본 시각
 
     func refresh(_ service: String, minInterval: TimeInterval) {
         guard widgets.contains(.aiUsage), visibleServices.contains(service), !inFlight.contains(service) else { return }
         let now = Date()
-        if let t = nextAllowed[service], now < t, minInterval > 0 { return }
+        if let t = lastAttempt[service], now.timeIntervalSince(t) < minInterval { return }
         // Claude는 사용자가 "연결하기"를 누르기 전엔 키체인을 건드리지 않음 (허용 창 방지)
         if service == "Claude" && !claudeConnected {
             var u = AIUsage(service: "Claude"); u.needsConnect = true
@@ -737,7 +795,7 @@ final class IslandModel: ObservableObject {
         }
         inFlight.insert(service)
         refreshing = true
-        nextAllowed[service] = now.addingTimeInterval(minInterval)
+        lastAttempt[service] = now
         let key = apiKeys[service] ?? ""
         let custom = customs.first { $0.serviceID == service }
         Task {
@@ -753,7 +811,7 @@ final class IslandModel: ObservableObject {
                 else { new = await KeyProvider.fetch(id: service, key: key) }
             }
             // 너무 자주 물어봐서 거절(429)되면 1분 쉬기
-            if new.error?.contains("429") == true { nextAllowed[service] = Date().addingTimeInterval(60) }
+            // (서버 거절 시 쉬는 시간은 각 서비스 쪽에서 관리)
             merge(new)
             inFlight.remove(service)
             refreshing = !inFlight.isEmpty
@@ -761,7 +819,7 @@ final class IslandModel: ObservableObject {
     }
 
     func refreshUsage(force: Bool = false) {
-        for s in visibleServices { refresh(s, minInterval: force ? 0 : 5) }
+        for s in visibleServices { refresh(s, minInterval: force ? 0 : (s == "Claude" ? 60 : 5)) }   // 섬을 열 때 Claude는 1분 넘었을 때만
     }
 
     // 설정 창
@@ -1529,7 +1587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.model.refresh("ChatGPT", minInterval: 1) }
         }) { watchers.append(w) }
         if let w = DirWatcher(path: home + "/.claude/projects", latency: 2, handler: { [weak self] in
-            MainActor.assumeIsolated { self?.model.refresh("Claude", minInterval: 15) }
+            MainActor.assumeIsolated { self?.model.refresh("Claude", minInterval: 180) }   // Claude Code 사용 중: 최대 3분에 1번
         }) { watchers.append(w) }
 
         if let s = debugStage {
@@ -1582,7 +1640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 실시간: 파일 감시가 놓친 것까지 주기적으로 다시 확인
             if sec % 5 == 0  { model.refresh("ChatGPT", minInterval: 4) }    // 내 맥의 파일이라 가벼움
             if sec % 10 == 0 { model.refresh("Gemini", minInterval: 9) }     // 내 맥의 Antigravity
-            if sec % 30 == 0 { model.refresh("Claude", minInterval: 25) }    // claude.ai 웹 사용분까지 반영
+            if sec % 300 == 0 { model.refresh("Claude", minInterval: 290) }  // 5분마다 (자주 물으면 서버가 거절함)
             if sec % 60 == 0 {                                               // API 잔액형은 1분마다
                 for s in model.visibleServices where !IslandModel.services.contains(s) {
                     model.refresh(s, minInterval: 55)
