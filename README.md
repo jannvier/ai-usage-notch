@@ -13,11 +13,12 @@ Claude · ChatGPT(Codex) · Gemini(Antigravity)의 5시간/주간 한도와 초�
 |---|---|---|
 | 닫힘 | 평소 | 노치와 똑같은 검은 영역 (티 안 남) |
 | 미니멀 | 노치에 마우스를 올리면 | 서비스별 5시간 사용량 원 그래프 |
-| 풀 | 클릭하면 | 요금제, 5시간·주간 사용량, 초기화 시간 + 시계·앱 바로가기 위젯 |
+| 풀 | 클릭하면 | 요금제, 5시간·주간 사용량, 초기화 시간 + YouTube Music·시계·앱 바로가기 위젯 |
 
 - 리퀴드 글래스 디자인 (켜고 끌 수 있어요)
 - 위젯 켜기/끄기, 순서 바꾸기
 - 앱 바로가기: 자주 쓰는 앱을 노치에 추가
+- YouTube Music: Chrome(또는 YouTube Music 앱)에서 재생 중인 곡, 앨범 사진, 이전·재생·다음 버튼
 
 ## 지원하는 AI 서비스
 
@@ -59,6 +60,10 @@ cd ai-usage-notch
 
 - 노치에 마우스를 올리고 클릭 → **⚙ 위젯 편집 → AI 서비스 관리**에서 볼 서비스를 고르고 API 키를 넣어요.
 - Claude는 카드의 **연결하기**를 누르면 키체인 허용 창이 한 번 떠요. "항상 허용"을 눌러주세요.
+- YouTube Music 위젯을 쓰려면 (Chrome에서 music.youtube.com 재생 중일 때):
+  1. 처음에 "NotchIsland가 Google Chrome을 제어하려고 합니다" 창이 뜨면 **허용**
+  2. Chrome 메뉴 **보기 → 개발자 → Apple Events의 JavaScript 허용**을 켜기
+     (이 설정은 Chrome 제어가 허용된 다른 앱도 Chrome 페이지를 읽을 수 있게 해요. 싫으면 안 켜도 되고, 그럼 곡 정보·버튼만 안 나와요)
 - 로그인할 때 자동으로 켜지게 하려면 설정에서 "로그인 시 자동 실행"을 켜요 (기본은 꺼짐).
 
 ## 개인정보
@@ -67,6 +72,7 @@ cd ai-usage-notch
   - Claude 사용량: Claude Code 로그인 정보로 `api.anthropic.com`에 직접 물어봐요.
   - Gemini 사용량: 내 맥에서 실행 중인 Antigravity(`127.0.0.1`)에 물어봐요.
   - API 키 서비스: 넣은 키로 해당 서비스 주소에 직접 물어봐요.
+  - YouTube Music: 내 맥의 Chrome에 열린 탭에서만 읽어요. 곡 제목은 로그에도 남기지 않아요.
 - API 키는 `~/Library/Application Support/NotchIsland/secrets.json`에 저장돼요 (본인만 읽기 권한).
 - Claude Code 토큰이 만료되면, 앱이 Claude Code CLI에 아주 짧은 질문(Haiku, "ok")을 보내서 토큰을 갱신해요. 사용량이 아주 조금 들어요.
 - 로그: `~/Library/Logs/NotchIsland.log` (토큰·키는 기록하지 않아요)
@@ -75,6 +81,7 @@ cd ai-usage-notch
 
 - ChatGPT 숫자는 **Codex를 쓸 때만** 바뀌어요 (chatgpt.com 사용분은 반영 안 됨).
 - Gemini는 Antigravity가 켜져 있을 때만 새로 받아와요. 꺼져 있으면 마지막 값을 보여줘요.
+- YouTube Music은 Chrome에서만 돼요 (Safari·다른 브라우저는 아직 안 됨).
 - Perplexity, Higgsfield처럼 공식 사용량 조회 통로가 없는 서비스는 기본 지원하지 않아요.
 
 ## 상표

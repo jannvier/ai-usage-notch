@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP="NotchIsland"
-VERSION="0.2.1"
+VERSION="0.3.0"
 BUNDLE="build/$APP.app"
 
 rm -rf "$BUNDLE"
@@ -33,6 +33,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
+  <key>NSAppleEventsUsageDescription</key><string>Chrome에서 재생 중인 YouTube Music 곡 정보를 보여주고 재생 버튼을 누르기 위해 필요해요.</string>
 </dict>
 </plist>
 EOF

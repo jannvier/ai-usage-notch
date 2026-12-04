@@ -575,6 +575,138 @@ final class DirWatcher {
     }
 }
 
+// MARK: - YouTube Music (Chrome)
+// Chrome에 열린 music.youtube.com 탭(YouTube Music 앱 포함)에서 곡 정보를 읽고 버튼을 누른다.
+// 필요한 것: ① "NotchIsland가 Chrome을 제어" 허용 1번 ② Chrome 보기 → 개발자 → "Apple Events의 JavaScript 허용"
+// Chrome이 꺼져 있으면 아무것도 안 함 (켜지 않음)
+
+struct NowPlaying: Equatable {
+    var title = ""
+    var artist = ""
+    var artwork: URL?
+    var playing = false
+    var position: Double = 0
+    var duration: Double = 0
+    var readAt = Date()
+    /// 마지막으로 읽은 뒤 흐른 시간만큼 진행 위치를 추정
+    func progress(at now: Date) -> Double {
+        guard duration > 0 else { return 0 }
+        let p = position + (playing ? now.timeIntervalSince(readAt) : 0)
+        return min(max(p / duration, 0), 1)
+    }
+}
+
+enum MusicStatus: Equatable {
+    case idle            // Chrome이 꺼져 있거나 YouTube Music 탭이 없음
+    case ok
+    case needJS(String)  // Chrome 설정에서 JavaScript 허용이 꺼짐 (탭 제목만 앎)
+    case denied          // 자동화 허용이 거부됨
+}
+
+enum MusicBridge {
+    static let chromeID = "com.google.Chrome"
+    static let queue = DispatchQueue(label: "music.bridge")
+    static var busy = false
+
+    static var chromeRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: chromeID).isEmpty
+    }
+
+    // 자바스크립트 안에서는 작은따옴표만 씀 (AppleScript 문자열을 큰따옴표로 감싸기 때문)
+    static let readJS = """
+    (()=>{const ms=navigator.mediaSession,m=ms&&ms.metadata,v=document.querySelector('video');\
+    const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:'';\
+    return JSON.stringify({t:m?m.title:'',a:m?m.artist:'',art:art,p:v?!v.paused:false,c:v?v.currentTime:0,d:v&&isFinite(v.duration)?v.duration:0});})()
+    """
+    static func clickJS(_ sel: String) -> String { "(()=>{const b=document.querySelector('\(sel)');if(b){b.click();return 'ok'}return 'none'})()" }
+
+    /// 첫 번째 YouTube Music 탭에서 js를 실행하고 결과 문자열을 돌려줌
+    static func script(_ js: String) -> String {
+        """
+        tell application id "\(chromeID)"
+          repeat with w in windows
+            repeat with t in tabs of w
+              if URL of t starts with "https://music.youtube.com" then
+                try
+                  return "OK:" & (execute t javascript "\(js)")
+                on error errMsg number errNum
+                  return "NOJS:" & (title of t)
+                end try
+              end if
+            end repeat
+          end repeat
+          return "NOTAB"
+        end tell
+        """
+    }
+
+    /// osascript로 실행 (별도 프로세스라 앱이 멈추지 않음)
+    static func run(_ source: String) -> (out: String, err: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-"]
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
+        do { try p.run() } catch { return ("", error.localizedDescription) }
+        inPipe.fileHandleForWriting.write(source.data(using: .utf8)!)
+        try? inPipe.fileHandleForWriting.close()
+        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let err = errPipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (String(data: out, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    }
+
+    static var lastLogged = ""
+    static func read(_ done: @escaping (MusicStatus, NowPlaying?) -> Void) {
+        guard chromeRunning else { done(.idle, nil); return }
+        guard !busy else { return }
+        busy = true
+        queue.async {
+            let (out, err) = run(script(readJS))
+            let result: (MusicStatus, NowPlaying?)
+            if out.hasPrefix("OK:"), let d = out.dropFirst(3).data(using: .utf8),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                var n = NowPlaying()
+                n.title = j["t"] as? String ?? ""
+                n.artist = j["a"] as? String ?? ""
+                n.artwork = (j["art"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
+                n.playing = j["p"] as? Bool ?? false
+                n.position = num(j["c"]) ?? 0
+                n.duration = num(j["d"]) ?? 0
+                result = n.title.isEmpty ? (.idle, nil) : (.ok, n)
+            } else if out.hasPrefix("NOJS:") {
+                let title = String(out.dropFirst(5)).replacingOccurrences(of: " - YouTube Music", with: "")
+                result = (.needJS(title), nil)
+            } else if err.contains("-1743") || err.lowercased().contains("not authorized") {
+                result = (.denied, nil)
+            } else {
+                result = (.idle, nil)
+            }
+            // 상태가 바뀔 때만 기록 (곡 제목·가수는 기록하지 않음)
+            let tag = out.hasPrefix("OK:") ? "ok" : out.hasPrefix("NOJS:") ? "nojs" : out.isEmpty ? "err \(err.prefix(80))" : out
+            if tag != lastLogged { lastLogged = tag; Log.write("music \(tag)") }
+            DispatchQueue.main.async { busy = false; done(result.0, result.1) }
+        }
+    }
+
+    enum Action { case toggle, next, previous }
+    static func send(_ a: Action, then: @escaping () -> Void) {
+        guard chromeRunning else { return }
+        let sel: String
+        switch a {
+        case .toggle:   sel = "#play-pause-button"
+        case .next:     sel = "ytmusic-player-bar .next-button"
+        case .previous: sel = "ytmusic-player-bar .previous-button"
+        }
+        queue.async {
+            let (out, err) = run(script(clickJS(sel)))
+            Log.write("music action \(a) -> \(out.isEmpty ? String(err.prefix(80)) : out)")
+            DispatchQueue.main.async(execute: then)
+        }
+    }
+}
+
 // MARK: - 위젯 종류
 
 enum WidgetKind: String, CaseIterable, Codable, Identifiable {
@@ -585,7 +717,7 @@ enum WidgetKind: String, CaseIterable, Codable, Identifiable {
         case .aiUsage: return "AI 사용량"
         case .clock:   return "시계"
         case .apps:    return "앱 바로가기"
-        case .music:   return "음악 (데모)"
+        case .music:   return "YouTube Music"
         }
     }
     var icon: String {
@@ -615,8 +747,8 @@ final class IslandModel: ObservableObject {
     @Published var stage: IslandStage = .closed
     @Published var editing = false
     @Published var now = Date()
-    @Published var progress: Double = 0.32
-    @Published var playing = true
+    @Published var nowPlaying: NowPlaying?
+    @Published var musicStatus: MusicStatus = .idle
     @Published var loginEnabled = SMAppService.mainApp.status == .enabled
     @Published var refreshing = false
     @Published var glassOn = UserDefaults.standard.object(forKey: "glassOn") as? Bool ?? true {
@@ -815,6 +947,31 @@ final class IslandModel: ObservableObject {
             merge(new)
             inFlight.remove(service)
             refreshing = !inFlight.isEmpty
+        }
+    }
+
+    // YouTube Music — 음악 위젯이 켜져 있을 때만 읽음
+    func refreshMusic() {
+        guard widgets.contains(.music) else { return }
+        MusicBridge.read { [weak self] status, np in
+            guard let self else { return }
+            if self.musicStatus != status { self.musicStatus = status }
+            if let np {
+                // 진행 위치만 조금 바뀐 거면 화면 추정값을 그대로 둠 (1초마다 다시 그리지 않게)
+                if let old = self.nowPlaying, old.title == np.title, old.playing == np.playing,
+                   abs(old.progress(at: np.readAt) * old.duration - np.position) < 2 { return }
+                self.nowPlaying = np
+            } else if status == .idle {
+                self.nowPlaying = nil
+            }
+        }
+    }
+    func musicAction(_ a: MusicBridge.Action) {
+        if a == .toggle, var n = nowPlaying {    // 누르자마자 화면부터 바꿈
+            n.position = n.progress(at: Date()) * n.duration; n.readAt = Date(); n.playing.toggle(); nowPlaying = n
+        }
+        MusicBridge.send(a) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.refreshMusic() }
         }
     }
 
@@ -1061,9 +1218,15 @@ struct MinimalView: View {
                     Image(nsImage: NSWorkspace.shared.icon(forFile: p)).resizable().frame(width: 22, height: 22)
                 }
             case .music:
-                AlbumArt(size: 26)
-                Text("Midnight Drive").font(.system(size: 12, weight: .semibold))
-                Equalizer(playing: model.playing)
+                if let n = model.nowPlaying {
+                    AlbumArt(size: 26, url: n.artwork)
+                    Text(n.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text(n.artist).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    Equalizer(playing: n.playing)
+                } else {
+                    AlbumArt(size: 26)
+                    Text("재생 중인 음악 없음").font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
+                }
             case nil:
                 Text("위젯 없음").font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
             }
@@ -1291,30 +1454,61 @@ struct AppsWidget: View {
     }
 }
 
-// MARK: 음악 위젯 (데모 데이터)
+// MARK: 음악 위젯 (YouTube Music)
 
 struct MusicWidget: View {
     @ObservedObject var model: IslandModel
     var body: some View {
         HStack(spacing: 12) {
-            AlbumArt(size: 52)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Midnight Drive").font(.system(size: 13, weight: .bold))
-                    Text("Demo Artist").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
-                    Spacer()
-                    Equalizer(playing: model.playing)
+            if let n = model.nowPlaying {
+                AlbumArt(size: 52, url: n.artwork)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(n.title).font(.system(size: 13, weight: .bold)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Equalizer(playing: n.playing)
+                    }
+                    Text(n.artist).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    ProgressView(value: n.progress(at: model.now)).tint(.white).controlSize(.small)
                 }
-                ProgressView(value: model.progress).tint(.white)
+                HStack(spacing: 4) {
+                    control("backward.fill", 15) { model.musicAction(.previous) }
+                    control(n.playing ? "pause.fill" : "play.fill", 20) { model.musicAction(.toggle) }
+                    control("forward.fill", 15) { model.musicAction(.next) }
+                }
+            } else {
+                AlbumArt(size: 52)
+                VStack(alignment: .leading, spacing: 4) { message }
+                Spacer(minLength: 0)
             }
-            Button { model.playing.toggle() } label: {
-                Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 20))
-                    .frame(width: 36)
-            }.buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    func control(_ icon: String, _ size: CGFloat, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: size)).frame(width: 34, height: 34).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    @ViewBuilder var message: some View {
+        let dim = Color.white.opacity(0.55)
+        switch model.musicStatus {
+        case .needJS(let title):
+            Text(title.isEmpty ? "YouTube Music" : title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            Text("Chrome 메뉴 보기 → 개발자 → 'Apple Events의 JavaScript 허용'을 켜면 곡 정보와 버튼이 나와요")
+                .font(.system(size: 10)).foregroundStyle(dim).lineLimit(2)
+        case .denied:
+            Text("Chrome 제어 허용이 꺼져 있어요").font(.system(size: 12, weight: .semibold))
+            Text("시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 NotchIsland의 Google Chrome을 켜주세요")
+                .font(.system(size: 10)).foregroundStyle(dim).lineLimit(2)
+        default:
+            Text("재생 중인 음악 없음").font(.system(size: 12, weight: .semibold))
+            Text("Chrome이나 YouTube Music 앱에서 music.youtube.com을 틀면 여기 나와요")
+                .font(.system(size: 10)).foregroundStyle(dim).lineLimit(2)
+        }
     }
 }
 
@@ -1498,11 +1692,20 @@ struct Pill: View {
 
 struct AlbumArt: View {
     let size: CGFloat
-    var body: some View {
+    var url: URL? = nil
+    var placeholder: some View {
         RoundedRectangle(cornerRadius: size * 0.22)
-            .fill(LinearGradient(colors: [.purple, .pink, .orange], startPoint: .topLeading, endPoint: .bottomTrailing))
-            .frame(width: size, height: size)
-            .overlay(Image(systemName: "music.note").font(.system(size: size * 0.4, weight: .bold)))
+            .fill(.white.opacity(0.12))
+            .overlay(Image(systemName: "music.note").font(.system(size: size * 0.4, weight: .bold)).foregroundStyle(.white.opacity(0.6)))
+    }
+    var body: some View {
+        Group {
+            if let url {
+                AsyncImage(url: url) { img in img.resizable().aspectRatio(contentMode: .fill) } placeholder: { placeholder }
+            } else { placeholder }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
     }
 }
 
@@ -1636,7 +1839,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if sec != lastSecond {                // 화면 시계는 1초에 한 번만 갱신
             lastSecond = sec
             model.now = Date()
-            if model.playing { model.progress = (model.progress + 0.004).truncatingRemainder(dividingBy: 1) }
+            // 음악: 노치가 열려 있으면 1초마다, 닫혀 있으면 3초마다
+            if model.stage != .closed || sec % 3 == 0 { model.refreshMusic() }
             // 실시간: 파일 감시가 놓친 것까지 주기적으로 다시 확인
             if sec % 5 == 0  { model.refresh("ChatGPT", minInterval: 4) }    // 내 맥의 파일이라 가벼움
             if sec % 10 == 0 { model.refresh("Gemini", minInterval: 9) }     // 내 맥의 Antigravity
