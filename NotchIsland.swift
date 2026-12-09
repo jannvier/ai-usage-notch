@@ -40,6 +40,8 @@ struct AIUsage: Codable, Equatable {
     var fiveHour: UsageWindow?
     var weekly: UsageWindow?
     var daily: UsageWindow?      // Gemini는 5시간/주간 대신 일일 한도
+    var modelWeekly: UsageWindow?    // 모델별 주간 한도 (Claude Max 이상의 Fable 한도)
+    var modelWeeklyName: String?     // 그 모델 이름 (예: "Fable")
     var updatedAt: Date?         // 이 숫자가 기록된 시각
     var error: String?
     var balance: String?         // 크레딧/잔액형 서비스 (예: "$12.30")
@@ -61,7 +63,7 @@ struct ServiceInfo: Identifiable {
 }
 
 let serviceCatalog: [ServiceInfo] = [
-    .init(id: "Claude",      name: "Claude",      kind: .local,  note: "Claude Code 로그인으로 5시간·주간 한도 (키체인 허용 1번)"),
+    .init(id: "Claude",      name: "Claude",      kind: .local,  note: "Claude Code 로그인으로 5시간·주간 한도, Max 이상은 Fable 한도 (키체인 허용 1번)"),
     .init(id: "ChatGPT",     name: "ChatGPT",     kind: .local,  note: "Codex 사용 기록에서 5시간·주간 한도 (허용 창 없음)"),
     .init(id: "Gemini",      name: "Gemini",      kind: .local,  note: "Antigravity가 켜져 있을 때 5시간·주간 한도 (허용 창 없음)"),
     .init(id: "DeepSeek",    name: "DeepSeek",    kind: .apiKey, note: "API 잔액 · platform.deepseek.com 에서 API 키 발급"),
@@ -300,6 +302,21 @@ enum ClaudeProvider {
             }
             u.fiveHour = window(j["five_hour"])
             u.weekly = window(j["seven_day"])
+            // 모델별 주간 한도: limits 목록에서 kind가 "weekly_scoped"이고 모델이 지정된 항목 (Fable 우선)
+            // Max 이상 요금제에만 있음. Pro/Free는 표시하지 않는다.
+            if !["Pro", "Free"].contains(u.plan ?? ""), let limits = j["limits"] as? [[String: Any]] {
+                let scoped = limits.compactMap { l -> (String, UsageWindow)? in
+                    guard l["kind"] as? String == "weekly_scoped",
+                          let scope = l["scope"] as? [String: Any],
+                          let m = scope["model"] as? [String: Any],
+                          let name = m["display_name"] as? String,
+                          let p = num(l["percent_precise"]) ?? num(l["percent"]) else { return nil }
+                    return (name, UsageWindow(usedPercent: p, resetsAt: parseISO(l["resets_at"] as? String)))
+                }
+                if let pick = scoped.first(where: { $0.0.lowercased().contains("fable") }) ?? scoped.first {
+                    u.modelWeeklyName = pick.0; u.modelWeekly = pick.1
+                }
+            }
             u.updatedAt = Date()
         } catch {
             u.error = "네트워크 오류"; Log.write("claude error \(error.localizedDescription)")
@@ -835,11 +852,19 @@ final class IslandModel: ObservableObject {
     }
 
     // AI 사용량 위젯 높이: 한 줄에 3칸, 최대 3줄
-    static let cardHeight: CGFloat = 134, cardGap: CGFloat = 8
-    var aiRows: Int { min(max(Int(ceil(Double(visibleServices.count) / 3)), 1), 3) }
+    // 카드 안에 한도 줄이 3개(예: Claude의 Fable 주간)인 칸이 있는 줄만 더 높게
+    static let cardHeight: CGFloat = 134, tallCardHeight: CGFloat = 170, cardGap: CGFloat = 8
+    var aiRowList: [[String]] {
+        let list = Array(visibleServices.prefix(9))
+        return stride(from: 0, to: list.count, by: 3).map { Array(list[$0..<min($0 + 3, list.count)]) }
+    }
+    func cardHeight(row: [String]) -> CGFloat {
+        row.contains { usages[$0]?.modelWeekly != nil } ? Self.tallCardHeight : Self.cardHeight
+    }
     func widgetHeight(_ k: WidgetKind) -> CGFloat {
         if k == .aiUsage {
-            return visibleServices.isEmpty ? 50 : CGFloat(aiRows) * Self.cardHeight + CGFloat(aiRows - 1) * Self.cardGap
+            let rows = aiRowList
+            return rows.isEmpty ? 50 : rows.map(cardHeight).reduce(0, +) + CGFloat(rows.count - 1) * Self.cardGap
         }
         return k.height
     }
@@ -1288,9 +1313,8 @@ struct MiniGauge: View {
 struct AIUsageWidget: View {
     @ObservedObject var model: IslandModel
     var body: some View {
-        let list = Array(model.visibleServices.prefix(9))      // 한 줄 3칸 × 최대 3줄
-        let rows = stride(from: 0, to: list.count, by: 3).map { Array(list[$0..<min($0 + 3, list.count)]) }
-        if list.isEmpty {
+        let rows = model.aiRowList      // 한 줄 3칸 × 최대 3줄
+        if rows.isEmpty {
             Button { model.openSettings() } label: {
                 Text("설정에서 볼 AI 서비스를 골라줘").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1307,7 +1331,7 @@ struct AIUsageWidget: View {
                         // 마지막 줄이 3칸보다 적으면 빈 자리로 폭 맞추기
                         ForEach(0..<(3 - row.count), id: \.self) { _ in Color.clear.frame(maxWidth: .infinity) }
                     }
-                    .frame(height: IslandModel.cardHeight)
+                    .frame(height: model.cardHeight(row: row))
                 }
             }
         }
@@ -1353,6 +1377,7 @@ struct UsageCard: View {
                 }
                 if let w = u.fiveHour { UsageRow(label: "5시간", window: w, now: now) }
                 if let w = u.weekly   { UsageRow(label: "주간", window: w, now: now) }
+                if let w = u.modelWeekly { UsageRow(label: "\(u.modelWeeklyName ?? "모델") 주간", window: w, now: now) }
                 if let w = u.daily    { UsageRow(label: u.balance == nil ? "일일" : "사용률", window: w, now: now) }
                 Spacer(minLength: 0)
                 Text(u.error.map { "⚠︎ \($0)" } ?? "\(agoText(u.updatedAt, now: now)) 기록")
