@@ -1,6 +1,6 @@
 // NotchIsland (ai-usage-notch) — 맥북 노치에서 AI 사용량을 보는 위젯
 // 단계: 닫힘(노치 크기) → 미니멀(마우스 올림) → 풀(클릭)
-// 위젯: AI 사용량(Claude·ChatGPT·Gemini 외), 시계, 앱 바로가기, 음악(데모) — ⚙에서 켜고 끄고 순서 변경
+// 위젯: AI 사용량(Claude·Codex·Antigravity 외), 시계, 앱 바로가기, 음악(데모) — ⚙에서 켜고 끄고 순서 변경
 // 빌드: ./build.sh (설치까지) · ./build.sh release (배포용 zip만)
 // 라이선스: MIT
 // 로그: ~/Library/Logs/NotchIsland.log (토큰은 절대 기록하지 않음)
@@ -10,6 +10,7 @@ import SwiftUI
 import ServiceManagement
 import Security
 import UniformTypeIdentifiers
+import ScriptingBridge
 
 // MARK: - 로그
 
@@ -64,8 +65,8 @@ struct ServiceInfo: Identifiable {
 
 let serviceCatalog: [ServiceInfo] = [
     .init(id: "Claude",      name: "Claude",      kind: .local,  note: "Claude Code 로그인으로 5시간·주간 한도, Max 이상은 Fable 한도 (키체인 허용 1번)"),
-    .init(id: "ChatGPT",     name: "ChatGPT",     kind: .local,  note: "Codex 사용 기록에서 5시간·주간 한도 (허용 창 없음)"),
-    .init(id: "Gemini",      name: "Gemini",      kind: .local,  note: "Antigravity가 켜져 있을 때 5시간·주간 한도 (허용 창 없음)"),
+    .init(id: "ChatGPT",     name: "Codex",       kind: .local,  note: "Codex 사용 기록에서 5시간·주간 한도 · ChatGPT 채팅 한도는 안 보임 (허용 창 없음)"),
+    .init(id: "Gemini",      name: "Antigravity", kind: .local,  note: "Antigravity가 켜져 있을 때 5시간·주간 한도 · Gemini 앱 채팅 한도는 안 보임 (허용 창 없음)"),
     .init(id: "DeepSeek",    name: "DeepSeek",    kind: .apiKey, note: "API 잔액 · platform.deepseek.com 에서 API 키 발급"),
     .init(id: "OpenRouter",  name: "OpenRouter",  kind: .apiKey, note: "API 크레딧 · openrouter.ai/settings/keys"),
     .init(id: "Kimi",        name: "Kimi",        kind: .apiKey, note: "Moonshot API 잔액 · platform.moonshot.ai"),
@@ -622,6 +623,7 @@ enum MusicStatus: Equatable {
 
 enum MusicBridge {
     static let chromeID = "com.google.Chrome"
+    static let ytmAppID = "com.google.Chrome.app.cinhimbnkkaeohfgghhklpknlkffjgod"   // Chrome으로 설치한 YouTube Music 앱
     static let queue = DispatchQueue(label: "music.bridge")
     static var busy = false
 
@@ -629,49 +631,70 @@ enum MusicBridge {
         !NSRunningApplication.runningApplications(withBundleIdentifier: chromeID).isEmpty
     }
 
-    // 자바스크립트 안에서는 작은따옴표만 씀 (AppleScript 문자열을 큰따옴표로 감싸기 때문)
+    // 재생 위치·길이는 하단 재생 바(#progress-bar)에서 읽음. <video>는 여러 곡이 이어 붙은 스트림이라
+    // currentTime이 곡 시작에서 0이 아니고 duration도 버퍼가 늘 때마다 커져서 곡 위치와 안 맞음
     static let readJS = """
     (()=>{const ms=navigator.mediaSession,m=ms&&ms.metadata,v=document.querySelector('video');\
+    const pb=document.querySelector('ytmusic-player-bar #progress-bar');\
+    const bc=pb?parseFloat(pb.getAttribute('value')):NaN,bd=pb?parseFloat(pb.getAttribute('aria-valuemax')):NaN;\
+    const ok=isFinite(bc)&&isFinite(bd)&&bd>0;\
     const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:'';\
-    return JSON.stringify({t:m?m.title:'',a:m?m.artist:'',art:art,p:v?!v.paused:false,c:v?v.currentTime:0,d:v&&isFinite(v.duration)?v.duration:0});})()
+    return JSON.stringify({t:m?m.title:'',a:m?m.artist:'',art:art,p:v?!v.paused:false,c:ok?bc:0,d:ok?bd:0});})()
     """
     static func clickJS(_ sel: String) -> String { "(()=>{const b=document.querySelector('\(sel)');if(b){b.click();return 'ok'}return 'none'})()" }
 
-    /// 첫 번째 YouTube Music 탭에서 js를 실행하고 결과 문자열을 돌려줌
-    static func script(_ js: String) -> String {
-        """
-        tell application id "\(chromeID)"
-          repeat with w in windows
-            repeat with t in tabs of w
-              if URL of t starts with "https://music.youtube.com" then
-                try
-                  return "OK:" & (execute t javascript "\(js)")
-                on error errMsg number errNum
-                  return "NOJS:" & (title of t)
-                end try
-              end if
-            end repeat
-          end repeat
-          return "NOTAB"
-        end tell
-        """
+    // Chrome에 직접 말 걸기 (Scripting Bridge). 예전엔 osascript로 "Chrome"에 물었는데,
+    // 자동화 도구가 띄운 화면 없는 Chrome(같은 번들 id)이 같이 떠 있으면 macOS가 그쪽으로 보내서
+    // 탭을 못 찾는 일이 생겼음. 그래서 Chrome 프로세스를 하나씩 pid로 집어서 물어봄.
+    final class EventErrors: NSObject, SBApplicationDelegate {
+        var code = 0
+        func eventDidFail(_ event: UnsafePointer<AppleEvent>, withError error: Error) -> Any? {
+            code = (error as NSError).code
+            return nil
+        }
     }
 
-    /// osascript로 실행 (별도 프로세스라 앱이 멈추지 않음)
-    static func run(_ source: String) -> (out: String, err: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-"]
-        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
-        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
-        do { try p.run() } catch { return ("", error.localizedDescription) }
-        inPipe.fileHandleForWriting.write(source.data(using: .utf8)!)
-        try? inPipe.fileHandleForWriting.close()
-        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let err = errPipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (String(data: out, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    enum TabResult { case ok(String), noJS(String), noTab, denied }
+
+    /// 화면이 있는 Chrome들에서 첫 번째 YouTube Music 탭을 찾아 body를 실행 (탭 번호는 1부터)
+    static func withMusicTab(_ body: (SBApplication, AnyObject, AnyObject, Int, EventErrors) -> TabResult) -> TabResult {
+        var denied = false
+        for a in NSRunningApplication.runningApplications(withBundleIdentifier: chromeID)
+        where a.activationPolicy != .prohibited {                 // 화면 없는(headless) Chrome은 건너뜀
+            guard let app = SBApplication(processIdentifier: a.processIdentifier) else { continue }
+            let errs = EventErrors()
+            app.delegate = errs
+            app.timeout = 300                                      // 1/60초 단위 → 5초
+            let wins = (app.value(forKey: "windows") as? SBElementArray)?.compactMap { $0 as AnyObject } ?? []
+            if errs.code == -1743 { denied = true; continue }      // 자동화 허용 거부
+            for w in wins {
+                let tabs = (w.value(forKey: "tabs") as? SBElementArray)?.compactMap { $0 as AnyObject } ?? []
+                for (i, t) in tabs.enumerated() {
+                    let url = t.value(forKey: "URL") as? String ?? ""
+                    if url.hasPrefix("https://music.youtube.com") { return body(app, w, t, i + 1, errs) }
+                }
+            }
+        }
+        return denied ? .denied : .noTab
+    }
+
+    /// YouTube Music 탭에서 js를 실행하고 결과 문자열을 돌려줌
+    static func runJS(_ js: String) -> TabResult {
+        withMusicTab { _, _, tab, _, errs in
+            errs.code = 0
+            let r = tab.perform(NSSelectorFromString("executeJavascript:"), with: js)?.takeUnretainedValue() as? String
+            if let r, errs.code == 0 { return .ok(r) }
+            return .noJS(tab.value(forKey: "title") as? String ?? "")   // Chrome의 "Apple Events의 JavaScript 허용"이 꺼짐
+        }
+    }
+
+    static func tag(_ r: TabResult) -> String {
+        switch r {
+        case .ok: return "ok"
+        case .noJS: return "nojs"
+        case .noTab: return "NOTAB"
+        case .denied: return "denied"
+        }
     }
 
     static var lastLogged = ""
@@ -680,30 +703,65 @@ enum MusicBridge {
         guard !busy else { return }
         busy = true
         queue.async {
-            let (out, err) = run(script(readJS))
+            let r = runJS(readJS)
             let result: (MusicStatus, NowPlaying?)
-            if out.hasPrefix("OK:"), let d = out.dropFirst(3).data(using: .utf8),
-               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                var n = NowPlaying()
-                n.title = j["t"] as? String ?? ""
-                n.artist = j["a"] as? String ?? ""
-                n.artwork = (j["art"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
-                n.playing = j["p"] as? Bool ?? false
-                n.position = num(j["c"]) ?? 0
-                n.duration = num(j["d"]) ?? 0
-                result = n.title.isEmpty ? (.idle, nil) : (.ok, n)
-            } else if out.hasPrefix("NOJS:") {
-                let title = String(out.dropFirst(5)).replacingOccurrences(of: " - YouTube Music", with: "")
-                result = (.needJS(title), nil)
-            } else if err.contains("-1743") || err.lowercased().contains("not authorized") {
+            switch r {
+            case .ok(let out):
+                if let d = out.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    var n = NowPlaying()
+                    n.title = j["t"] as? String ?? ""
+                    n.artist = j["a"] as? String ?? ""
+                    n.artwork = (j["art"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
+                    n.playing = j["p"] as? Bool ?? false
+                    n.position = num(j["c"]) ?? 0
+                    n.duration = num(j["d"]) ?? 0
+                    result = n.title.isEmpty ? (.idle, nil) : (.ok, n)
+                } else {
+                    result = (.idle, nil)
+                }
+            case .noJS(let title):
+                result = (.needJS(title.replacingOccurrences(of: " - YouTube Music", with: "")), nil)
+            case .denied:
                 result = (.denied, nil)
-            } else {
+            case .noTab:
                 result = (.idle, nil)
             }
             // 상태가 바뀔 때만 기록 (곡 제목·가수는 기록하지 않음)
-            let tag = out.hasPrefix("OK:") ? "ok" : out.hasPrefix("NOJS:") ? "nojs" : out.isEmpty ? "err \(err.prefix(80))" : out
-            if tag != lastLogged { lastLogged = tag; Log.write("music \(tag)") }
+            let t = tag(r)
+            if t != lastLogged { lastLogged = t; Log.write("music \(t)") }
             DispatchQueue.main.async { busy = false; done(result.0, result.1) }
+        }
+    }
+
+    /// YouTube Music 탭(또는 앱 창)을 맨 앞으로. 없으면 Chrome에서 새로 염
+    static func focus() {
+        queue.async {
+            let r: TabResult = chromeRunning ? withMusicTab { app, win, _, index, _ in
+                win.setValue(index, forKey: "activeTabIndex")
+                win.setValue(1, forKey: "index")
+                app.activate()
+                return .ok("OK")
+            } : .noTab
+            Log.write("music focus -> \(tag(r))")
+            if case .ok = r { return }
+            DispatchQueue.main.async { openFallback() }
+        }
+    }
+
+    /// 탭을 못 찾았을 때: 설치된 YouTube Music 앱(PWA)이 있으면 그걸 열고, 없으면 Chrome에서 사이트를 염
+    static func openFallback() {
+        let ws = NSWorkspace.shared
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        if let pwa = ws.urlForApplication(withBundleIdentifier: ytmAppID) {
+            ws.openApplication(at: pwa, configuration: cfg)
+            return
+        }
+        guard let site = URL(string: "https://music.youtube.com") else { return }
+        if let chrome = ws.urlForApplication(withBundleIdentifier: chromeID) {
+            ws.open([site], withApplicationAt: chrome, configuration: cfg)
+        } else {
+            ws.open(site)
         }
     }
 
@@ -717,8 +775,10 @@ enum MusicBridge {
         case .previous: sel = "ytmusic-player-bar .previous-button"
         }
         queue.async {
-            let (out, err) = run(script(clickJS(sel)))
-            Log.write("music action \(a) -> \(out.isEmpty ? String(err.prefix(80)) : out)")
+            let r = runJS(clickJS(sel))
+            var detail = tag(r)
+            if case .ok(let out) = r { detail = out }
+            Log.write("music action \(a) -> \(detail)")
             DispatchQueue.main.async(execute: then)
         }
     }
@@ -1002,6 +1062,34 @@ final class IslandModel: ObservableObject {
 
     func refreshUsage(force: Bool = false) {
         for s in visibleServices { refresh(s, minInterval: force ? 0 : (s == "Claude" ? 60 : 5)) }   // 섬을 열 때 Claude는 1분 넘었을 때만
+    }
+
+    // 사용량 카드를 누르면 그 AI의 앱을 실행 (앱이 없으면 웹사이트)
+    // 앱 이름이 아니라 번들 id로 찾음: ChatGPT 앱은 Codex가 합쳐진 앱이라 id가 com.openai.codex
+    static let serviceLaunch: [String: (apps: [String], web: String)] = [
+        "Claude":      (["com.anthropic.claudefordesktop"], "https://claude.ai"),
+        "ChatGPT":     (["com.openai.codex", "com.openai.chat"], "https://chatgpt.com/codex"),
+        "Gemini":      (["com.google.antigravity", "com.google.antigravity-ide"], "https://antigravity.google"),
+        "DeepSeek":    ([], "https://platform.deepseek.com/usage"),
+        "OpenRouter":  ([], "https://openrouter.ai/activity"),
+        "Kimi":        ([], "https://platform.moonshot.ai/console"),
+        "SiliconFlow": ([], "https://cloud.siliconflow.cn"),
+    ]
+    func openService(_ id: String) {
+        guard let t = Self.serviceLaunch[id] else { return }     // 직접 추가한 서비스는 열 곳을 모름
+        stage = .closed
+        let ws = NSWorkspace.shared
+        // 이미 실행 중인 쪽을 먼저, 아니면 설치된 순서대로
+        let running = t.apps.first { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+        if let bid = running ?? t.apps.first(where: { ws.urlForApplication(withBundleIdentifier: $0) != nil }),
+           let url = ws.urlForApplication(withBundleIdentifier: bid) {
+            let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+            ws.openApplication(at: url, configuration: cfg)
+            Log.write("open app \(bid)")
+        } else if let url = URL(string: t.web) {
+            ws.open(url)
+            Log.write("open web \(id)")
+        }
     }
 
     // 설정 창
@@ -1325,7 +1413,15 @@ struct AIUsageWidget: View {
                     HStack(spacing: 8) {
                         ForEach(row, id: \.self) { s in
                             UsageCard(service: s, name: model.name(of: s), usage: model.usages[s], now: model.now,
-                                      onConnect: { model.connectClaude() })
+                                      onConnect: { model.connectClaude() },
+                                      clickable: IslandModel.serviceLaunch[s] != nil && !model.editing
+                                                 && model.usages[s]?.needsConnect != true)
+                                .contentShape(Rectangle())
+                                .onTapGesture {      // "연결하기" 버튼은 버튼이 먼저 받음
+                                    guard !model.editing, model.usages[s]?.needsConnect != true else { return }
+                                    model.openService(s)
+                                }
+                                .help(IslandModel.serviceLaunch[s] == nil ? "" : "눌러서 \(model.name(of: s)) 열기")
                                 .debugFrame("card \(s)")
                         }
                         // 마지막 줄이 3칸보다 적으면 빈 자리로 폭 맞추기
@@ -1338,12 +1434,30 @@ struct AIUsageWidget: View {
     }
 }
 
+/// 눌러서 뭔가 여는 카드: 마우스를 올리면 살짝 커지고 밝아지며 테두리가 생김
+struct HoverCard: ViewModifier {
+    var color: Color
+    var enabled = true
+    @State private var hovered = false
+    func body(content: Content) -> some View {
+        let lit = enabled && hovered
+        content
+            .background(.white.opacity(lit ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(color.opacity(lit ? 0.7 : 0), lineWidth: 1.2))
+            .scaleEffect(lit ? 1.035 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: lit)
+            .onHover { hovered = $0 }
+    }
+}
+
 struct UsageCard: View {
     let service: String
     let name: String
     let usage: AIUsage?
     let now: Date
     var onConnect: () -> Void = {}
+    var clickable = false          // 눌러서 앱을 열 수 있는 카드면 마우스를 올렸을 때 반응
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -1393,7 +1507,7 @@ struct UsageCard: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .modifier(HoverCard(color: serviceColor(service), enabled: clickable))
     }
 }
 
@@ -1509,7 +1623,14 @@ struct MusicWidget: View {
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .modifier(HoverCard(color: Color(red: 1.0, green: 0.25, blue: 0.25), enabled: !model.editing))
+        .contentShape(Rectangle())
+        .onTapGesture {      // 재생 버튼들은 버튼이 먼저 받음
+            guard !model.editing else { return }
+            model.stage = .closed
+            MusicBridge.focus()
+        }
+        .help("눌러서 YouTube Music 열기")
     }
 
     func control(_ icon: String, _ size: CGFloat, _ action: @escaping () -> Void) -> some View {
