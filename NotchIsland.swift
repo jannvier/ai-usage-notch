@@ -11,6 +11,10 @@ import ServiceManagement
 import Security
 import UniformTypeIdentifiers
 import ScriptingBridge
+import IOKit.ps
+import IOKit.hid
+import CoreBluetooth
+import IOBluetooth
 
 // MARK: - 로그
 
@@ -593,6 +597,392 @@ final class DirWatcher {
     }
 }
 
+// MARK: - 배터리
+// 맥 본체: IOKit 전원 정보
+// 블루투스 기기: system_profiler가 주는 연결된 기기 정보 (에어팟은 왼쪽·오른쪽·케이스, 헤드폰은 본체)
+//   → 연결돼 있고 배터리를 알려주는 기기만 보인다. 연결이 끊기면 자동으로 사라짐
+
+struct BatteryPart: Equatable, Hashable {
+    let label: String      // "L", "R", "케이스", "" (본체 하나뿐이면 빈 글자)
+    let percent: Int
+}
+
+/// 배터리 위젯에 놓는 순서의 단위 (사용자가 편집 화면에서 바꿀 수 있음)
+enum BatteryGroup: String, CaseIterable, Codable {
+    case mac, phone, tablet, audio, mouse, keyboard, other
+    static let defaultOrder: [BatteryGroup] = [.mac, .phone, .tablet, .audio, .mouse, .keyboard]   // other는 항상 맨 뒤
+    var title: String {
+        switch self {
+        case .mac: return "맥"
+        case .phone: return "아이폰"
+        case .tablet: return "아이패드"
+        case .audio: return "에어팟·헤드폰"
+        case .mouse: return "마우스"
+        case .keyboard: return "키보드"
+        case .other: return "기타"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .mac: return "laptopcomputer"
+        case .phone: return "iphone"
+        case .tablet: return "ipad"
+        case .audio: return "airpods"
+        case .mouse: return "computermouse"
+        case .keyboard: return "keyboard"
+        case .other: return "dot.radiowaves.left.and.right"
+        }
+    }
+}
+
+struct BatteryDevice: Identifiable, Equatable {
+    enum Kind: Equatable { case mac, airpods, headphones, mouse, keyboard, phone, tablet, other }
+    let id: String         // 기기 이름
+    let kind: Kind
+    let parts: [BatteryPart]
+    var charging = false   // 실제로 충전 중
+    var pluggedIn = false  // 전원에 연결됨 (가득 차서 충전을 멈춘 상태 포함)
+
+    var name: String { id }
+    var lowest: Int { parts.map(\.percent).min() ?? 0 }
+    var powered: Bool { charging || pluggedIn }    // 충전(번개·플러그) 표시를 할지
+    /// 고리에 쓸 값: 에어팟은 케이스를 빼고 이어폰 쪽에서 낮은 값
+    var ringPercent: Int { (parts.filter { $0.label != "케이스" }.map(\.percent).min()) ?? lowest }
+    var isLow: Bool { !powered && ringPercent <= 20 }
+    var group: BatteryGroup {
+        switch kind {
+        case .mac: return .mac
+        case .phone: return .phone
+        case .tablet: return .tablet
+        case .airpods, .headphones: return .audio
+        case .mouse: return .mouse
+        case .keyboard: return .keyboard
+        case .other: return .other
+        }
+    }
+    /// 마우스를 올리면 보이는 설명 (위젯에는 글자를 안 씀)
+    var tooltip: String {
+        let pcts = parts.map { $0.label.isEmpty ? "\($0.percent)%" : "\($0.label) \($0.percent)%" }.joined(separator: ", ")
+        return "\(name) \(pcts)" + (charging ? " (충전 중)" : pluggedIn ? " (전원 연결됨)" : "")
+    }
+    var symbol: String {
+        switch kind {
+        case .mac:        return "laptopcomputer"
+        case .airpods:    return name.localizedCaseInsensitiveContains("pro") ? "airpods.pro" : "airpods"
+        case .headphones: return "headphones"
+        case .mouse:      return "computermouse"
+        case .keyboard:   return "keyboard"
+        case .phone:      return "iphone"
+        case .tablet:     return "ipad"
+        case .other:      return "dot.radiowaves.left.and.right"
+        }
+    }
+}
+
+enum BatteryReader {
+    /// devices: 배터리를 아는 기기 · paired: 이 맥과 짝지어진 모든 블루투스 기기 이름과 종류 (근처 기기 읽기에서 씀)
+    static func read() -> (devices: [BatteryDevice], paired: [String: BatteryDevice.Kind]) {
+        var list: [BatteryDevice] = []
+        if let mac = readMac() { list.append(mac) }
+        let bt = readBluetooth()
+        return (list + bt.devices, bt.paired)
+    }
+
+    static func readMac() -> BatteryDevice? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for s in sources {
+            guard let d = IOPSGetPowerSourceDescription(info, s)?.takeUnretainedValue() as? [String: Any],
+                  (d[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType,
+                  let cur = d[kIOPSCurrentCapacityKey] as? Int,
+                  let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
+            let pct = Int((Double(cur) / Double(max) * 100).rounded())
+            let charging = (d[kIOPSIsChargingKey] as? Bool) ?? false
+            let plugged = (d[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
+            return BatteryDevice(id: "MacBook", kind: .mac, parts: [BatteryPart(label: "", percent: pct)],
+                                 charging: charging, pluggedIn: plugged)
+        }
+        return nil
+    }
+
+    static func readBluetooth() -> (devices: [BatteryDevice], paired: [String: BatteryDevice.Kind]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        p.arguments = ["SPBluetoothDataType", "-json"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { Log.write("battery: system_profiler failed \(error.localizedDescription)"); return ([], [:]) }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ctrl = (root["SPBluetoothDataType"] as? [[String: Any]])?.first else { return ([], [:]) }
+        let connected = ctrl["device_connected"] as? [[String: Any]] ?? []
+
+        func kindOf(_ name: String, _ info: [String: Any]) -> BatteryDevice.Kind {
+            let minor = (info["device_minorType"] as? String ?? "").lowercased()
+            return (name.localizedCaseInsensitiveContains("airpods") || info["device_serialNumberLeft"] != nil) ? .airpods
+                : (minor.contains("head") || minor.contains("audio")) ? .headphones : .other
+        }
+        var paired: [String: BatteryDevice.Kind] = [:]
+        for entry in connected + (ctrl["device_not_connected"] as? [[String: Any]] ?? []) {
+            for (name, value) in entry { paired[name] = kindOf(name, value as? [String: Any] ?? [:]) }
+        }
+
+        var list: [BatteryDevice] = []
+        for entry in connected {
+            for (name, value) in entry {
+                guard let info = value as? [String: Any] else { continue }
+                // 키 이름 예: device_batteryLevelLeft / Right / Case / Main, 값 예: "85%"
+                var parts: [BatteryPart] = []
+                for (k, v) in info where k.hasPrefix("device_batteryLevel") {
+                    guard let pct = Int(String(describing: v).filter(\.isNumber)) else { continue }
+                    let suffix = String(k.dropFirst("device_batteryLevel".count))
+                    let label: String
+                    switch suffix {
+                    case "Left":  label = "L"
+                    case "Right": label = "R"
+                    case "Case":  label = "케이스"
+                    default:      label = ""
+                    }
+                    parts.append(BatteryPart(label: label, percent: pct))
+                }
+                guard !parts.isEmpty else { continue }          // 배터리를 안 알려주는 기기(아이폰 등)는 숨김
+                let order = ["L": 0, "R": 1, "": 2, "케이스": 3]
+                parts.sort { (order[$0.label] ?? 9) < (order[$1.label] ?? 9) }
+                list.append(BatteryDevice(id: name, kind: kindOf(name, info), parts: parts))
+            }
+        }
+        return (list.sorted { $0.name < $1.name }, paired)
+    }
+}
+
+// MARK: - 근처 기기 배터리 (블루투스 저전력, 표준 배터리 서비스)
+// 아이폰·아이패드·일부 헤드폰(예: Beoplay HX)은 블루투스 저전력(BLE)의 표준 배터리 서비스(0x180F)로 남은 양을 알려준다.
+//   1분마다 6초 동안 주변을 훑어서, 이 맥과 짝지어진 기기(이름이 system_profiler 목록에 있는 것)에만 잠깐 접속해 읽고 바로 끊는다
+//   → 남의 기기에는 접속하지 않음. 에어팟은 system_profiler가 왼쪽·오른쪽·케이스를 따로 주니까 여기서는 건너뜀
+// 처음 한 번 "블루투스 사용" 허용 창이 뜬다 (Info.plist의 NSBluetoothAlwaysUsageDescription)
+
+final class NearbyBatteryReader: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    var onUpdate: (([BatteryDevice]) -> Void)?           // 전용 줄에서 불림
+
+    private let q = DispatchQueue(label: "notchisland.ble")
+    private var cm: CBCentralManager?
+    private var paired: [String: BatteryDevice.Kind] = [:]
+    private var results: [String: (device: BatteryDevice, at: Date)] = [:]
+    private var busy: [UUID: (p: CBPeripheral, pct: Int?, model: String?)] = [:]
+    private var doneThisRound = Set<UUID>()
+    private var scanning = false
+
+    private let batteryService = CBUUID(string: "180F"), batteryLevel = CBUUID(string: "2A19")
+    private let infoService = CBUUID(string: "180A"), modelNumber = CBUUID(string: "2A24")
+
+    /// 한 바퀴 읽기 (부르는 쪽에서 1분 간격을 맞춤)
+    func refresh(paired names: [String: BatteryDevice.Kind]) {
+        q.async { [self] in
+            paired = names.filter { $0.value != .airpods }
+            guard let cm else { cm = CBCentralManager(delegate: self, queue: q); return }   // 켜지면 didUpdateState에서 시작
+            startRound(cm)
+        }
+    }
+
+    private func startRound(_ cm: CBCentralManager) {
+        guard cm.state == .poweredOn, !scanning, !paired.isEmpty else { publish(); return }
+        doneThisRound = []
+        // 이미 맥에 붙어 있는 기기 (아이폰 등)
+        for p in cm.retrieveConnectedPeripherals(withServices: [batteryService]) { consider(p, connectable: true) }
+        scanning = true
+        cm.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        q.asyncAfter(deadline: .now() + 6) { [self] in
+            cm.stopScan(); scanning = false
+            q.asyncAfter(deadline: .now() + 8) { [self] in        // 응답 없는 접속은 정리
+                for (_, b) in busy { cm.cancelPeripheralConnection(b.p) }
+                busy = [:]
+                publish()
+            }
+        }
+    }
+
+    private func consider(_ p: CBPeripheral, connectable: Bool) {
+        guard connectable, let name = p.name, paired[name] != nil,
+              busy[p.identifier] == nil, !doneThisRound.contains(p.identifier), let cm else { return }
+        doneThisRound.insert(p.identifier)
+        busy[p.identifier] = (p, nil, nil)
+        p.delegate = self
+        cm.connect(p)
+    }
+
+    private func finish(_ p: CBPeripheral) {
+        guard let b = busy.removeValue(forKey: p.identifier) else { return }
+        cm?.cancelPeripheralConnection(p)
+        guard let pct = b.pct, let name = p.name else { return }
+        let model = b.model ?? ""
+        let kind: BatteryDevice.Kind = model.hasPrefix("iPhone") ? .phone
+            : model.hasPrefix("iPad") ? .tablet
+            : paired[name] ?? .other
+        results[name] = (BatteryDevice(id: name, kind: kind, parts: [BatteryPart(label: "", percent: pct)]), Date())
+        publish()
+    }
+
+    private func publish() {
+        results = results.filter { Date().timeIntervalSince($0.value.at) < 600 }   // 10분 넘게 못 읽으면 멀어진 것으로 보고 숨김
+        onUpdate?(results.values.map(\.device).sorted { $0.name < $1.name })
+    }
+
+    // CoreBluetooth 알림
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        Log.write("battery: bluetooth state \(c.state.rawValue) auth \(CBCentralManager.authorization.rawValue)")
+        if c.state == .poweredOn { startRound(c) } else { results = [:]; busy = [:]; scanning = false; publish() }
+    }
+    func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi: NSNumber) {
+        consider(p, connectable: (ad[CBAdvertisementDataIsConnectable] as? Bool) ?? false)
+    }
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+        p.discoverServices([batteryService, infoService])
+    }
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        busy[p.identifier] = nil
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        let services = p.services ?? []
+        guard services.contains(where: { $0.uuid == batteryService }) else { finish(p); return }
+        for s in services { p.discoverCharacteristics(s.uuid == batteryService ? [batteryLevel] : [modelNumber], for: s) }
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        let chars = s.characteristics ?? []
+        if s.uuid == batteryService && chars.isEmpty { finish(p); return }
+        if s.uuid == infoService && chars.isEmpty { busy[p.identifier]?.model = "" }
+        for ch in chars { p.readValue(for: ch) }
+    }
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
+        guard busy[p.identifier] != nil else { return }
+        let v = ch.value ?? Data()
+        if ch.uuid == batteryLevel {
+            guard error == nil, let b = v.first, b <= 100 else { finish(p); return }
+            busy[p.identifier]?.pct = Int(b)
+        } else if ch.uuid == modelNumber {
+            busy[p.identifier]?.model = String(decoding: v, as: UTF8.self)
+        }
+        // 배터리와 모델 번호(없으면 빈 글자)를 다 받으면 끝
+        if let b = busy[p.identifier], b.pct != nil, b.model != nil || !(p.services ?? []).contains(where: { $0.uuid == infoService }) { finish(p) }
+    }
+}
+
+// MARK: - 로지텍 무선 동글 (Bolt · Unifying) 기기 배터리
+// 동글로 연결된 마우스·키보드는 맥 블루투스를 거치지 않아서, 로지텍 통신 방식(HID++ 2.0)으로 직접 물어본다.
+//   동글의 HID++ 창구(사용 페이지 0xFF00, 20바이트 보고서)로 칸 1~6번에 차례로 질문
+//   이름: 기능 0x0005 · 배터리: 기능 0x1004(통합 배터리), 없으면 0x1000
+// 응답이 늦는 기기(절전 중)는 2초까지 기다리고, 그래도 없으면 마지막 값을 잠깐 유지
+
+final class LogiReader {
+    struct SlotInfo { let name: String; let kind: BatteryDevice.Kind; let batteryFeature: UInt8; let unified: Bool }
+
+    private var slots: [UInt8: SlotInfo] = [:]            // 칸별 기기 정보 (한 번 알아내면 재사용)
+    private var last: [UInt8: (BatteryDevice, Date)] = [:]
+    private let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)   // 동글이 보내는 응답을 받을 자리 (앱이 끝날 때까지 유지)
+    private var resp: [UInt8]?
+    private var want: (idx: UInt8, feat: UInt8, fnsw: UInt8)?
+    private let sw: UInt8 = 0x0A                          // 이 앱의 질문 표시 (로지텍 앱과 안 섞이게)
+
+    /// 백그라운드 스레드에서 부를 것 (응답을 기다리느라 최대 몇 초 걸림)
+    func read() -> [BatteryDevice] {
+        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+        IOHIDManagerSetDeviceMatching(mgr, [kIOHIDVendorIDKey: 0x046D, kIOHIDPrimaryUsagePageKey: 0xFF00] as CFDictionary)
+        guard IOHIDManagerOpen(mgr, 0) == kIOReturnSuccess else { return [] }
+        defer { IOHIDManagerClose(mgr, 0) }
+        let receivers = (IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice> ?? []).filter {
+            (IOHIDDeviceGetProperty($0, kIOHIDMaxOutputReportSizeKey as CFString) as? Int ?? 0) >= 20
+        }
+        guard let dev = receivers.first else { slots = [:]; last = [:]; return [] }   // 동글이 빠짐
+
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDDeviceRegisterInputReportCallback(dev, buf, 64, { ctx, _, _, _, _, report, len in
+            let me = Unmanaged<LogiReader>.fromOpaque(ctx!).takeUnretainedValue()
+            let r = Array(UnsafeBufferPointer(start: report, count: len))
+            guard r.count >= 4, let w = me.want, r[1] == w.idx else { return }
+            if (r[2] == w.feat && r[3] == w.fnsw) || (r[2] == 0xFF && r[3] == w.feat) || r[2] == 0x8F { me.resp = r }
+        }, ctx)
+        guard let loop = CFRunLoopGetCurrent() else { return [] }
+        IOHIDDeviceScheduleWithRunLoop(dev, loop, CFRunLoopMode.defaultMode.rawValue)
+        defer {
+            IOHIDDeviceRegisterInputReportCallback(dev, buf, 64, nil, nil)
+            IOHIDDeviceUnscheduleFromRunLoop(dev, loop, CFRunLoopMode.defaultMode.rawValue)
+        }
+
+        var list: [BatteryDevice] = []
+        for idx: UInt8 in 1...6 {
+            if slots[idx] == nil { slots[idx] = identify(dev, idx) }
+            guard let info = slots[idx] else { last[idx] = nil; continue }
+            let r = info.unified ? call(dev, idx, info.batteryFeature, 1) : call(dev, idx, info.batteryFeature, 0)
+            switch r {
+            case .ok(let s):
+                let pct = Int(s[0])
+                let charging: Bool, plugged: Bool
+                if info.unified {      // s[2]: 0 방전 1 충전 2 느린 충전 3 완충 4 오류 · s[3]: 외부 전원
+                    charging = s[2] == 1 || s[2] == 2
+                    plugged = s[2] == 3 || s[3] != 0
+                } else {               // s[2]: 1 충전 2 거의 다 참 3 완충
+                    charging = s[2] == 1 || s[2] == 2
+                    plugged = s[2] == 3
+                }
+                let d = BatteryDevice(id: info.name, kind: info.kind, parts: [BatteryPart(label: "", percent: pct)],
+                                      charging: charging, pluggedIn: plugged)
+                last[idx] = (d, Date()); list.append(d)
+            case .timeout:             // 절전 중일 수 있음 → 10분까지는 마지막 값 유지
+                if let (d, t) = last[idx], Date().timeIntervalSince(t) < 600 { list.append(d) }
+            case .error:               // 꺼졌거나 짝이 풀림 → 다음에 다시 알아냄
+                slots[idx] = nil; last[idx] = nil
+            }
+        }
+        return list
+    }
+
+    private enum Reply { case ok([UInt8]), error, timeout }
+
+    private func call(_ dev: IOHIDDevice, _ idx: UInt8, _ feat: UInt8, _ fn: UInt8, _ params: [UInt8] = []) -> Reply {
+        var msg = [UInt8](repeating: 0, count: 20)
+        msg[0] = 0x11; msg[1] = idx; msg[2] = feat; msg[3] = (fn << 4) | sw
+        for (i, p) in params.prefix(16).enumerated() { msg[4 + i] = p }
+        want = (idx, feat, (fn << 4) | sw); resp = nil
+        guard IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, 0x11, msg, msg.count) == kIOReturnSuccess else { return .error }
+        let end = Date().addingTimeInterval(2.0)
+        while resp == nil && Date() < end { CFRunLoopRunInMode(.defaultMode, 0.02, true) }
+        want = nil
+        guard let r = resp else { return .timeout }
+        return r[2] == feat ? .ok(Array(r[4...])) : .error
+    }
+
+    private func featureIndex(_ dev: IOHIDDevice, _ idx: UInt8, _ id: UInt16) -> UInt8? {
+        if case .ok(let r) = call(dev, idx, 0x00, 0x00, [UInt8(id >> 8), UInt8(id & 0xFF)]), r[0] != 0 { return r[0] }
+        return nil
+    }
+
+    /// 칸에 기기가 있으면 이름·종류·배터리 기능 번호를 알아냄
+    private func identify(_ dev: IOHIDDevice, _ idx: UInt8) -> SlotInfo? {
+        guard let nameF = featureIndex(dev, idx, 0x0005) else { return nil }
+        var name = ""
+        if case .ok(let c) = call(dev, idx, nameF, 0) {
+            let n = Int(c[0])
+            while name.utf8.count < n, case .ok(let part) = call(dev, idx, nameF, 1, [UInt8(name.utf8.count)]) {
+                let chunk = part.prefix(n - name.utf8.count).prefix { $0 != 0 }
+                if chunk.isEmpty { break }
+                name += String(decoding: chunk, as: UTF8.self)
+            }
+        }
+        var kind: BatteryDevice.Kind = .other
+        if case .ok(let t) = call(dev, idx, nameF, 2) {
+            switch t[0] { case 0, 2: kind = .keyboard; case 3, 4, 5: kind = .mouse; default: kind = .other }
+        }
+        if let f = featureIndex(dev, idx, 0x1004) {
+            return SlotInfo(name: name.isEmpty ? "Logitech" : name, kind: kind, batteryFeature: f, unified: true)
+        }
+        if let f = featureIndex(dev, idx, 0x1000) {
+            return SlotInfo(name: name.isEmpty ? "Logitech" : name, kind: kind, batteryFeature: f, unified: false)
+        }
+        return nil
+    }
+}
+
 // MARK: - YouTube Music (Chrome)
 // Chrome에 열린 music.youtube.com 탭(YouTube Music 앱 포함)에서 곡 정보를 읽고 버튼을 누른다.
 // 필요한 것: ① "NotchIsland가 Chrome을 제어" 허용 1번 ② Chrome 보기 → 개발자 → "Apple Events의 JavaScript 허용"
@@ -787,7 +1177,7 @@ enum MusicBridge {
 // MARK: - 위젯 종류
 
 enum WidgetKind: String, CaseIterable, Codable, Identifiable {
-    case aiUsage, clock, apps, music
+    case aiUsage, clock, apps, music, battery
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -795,6 +1185,7 @@ enum WidgetKind: String, CaseIterable, Codable, Identifiable {
         case .clock:   return "시계"
         case .apps:    return "앱 바로가기"
         case .music:   return "YouTube Music"
+        case .battery: return "배터리"
         }
     }
     var icon: String {
@@ -803,6 +1194,7 @@ enum WidgetKind: String, CaseIterable, Codable, Identifiable {
         case .clock:   return "clock"
         case .apps:    return "square.grid.2x2"
         case .music:   return "music.note"
+        case .battery: return "battery.75percent"
         }
     }
     var height: CGFloat {
@@ -811,13 +1203,89 @@ enum WidgetKind: String, CaseIterable, Codable, Identifiable {
         case .clock:   return 56
         case .apps:    return 60
         case .music:   return 76
+        case .battery: return 76      // 유튜브 뮤직 위젯과 같은 높이
         }
     }
 }
 
 // MARK: - 상태
 
-enum IslandStage { case closed, minimal, full }
+enum IslandStage { case closed, minimal, full, alert }   // alert: 닫힌 상태에서 잠깐 튀어나오는 알림
+
+// MARK: - 노치 알림 (AI 작업 · 기기 연결 · 충전기 · AI 한도)
+// 노치가 닫혀 있을 때 아이폰 다이내믹 아일랜드처럼 작게 튀어나왔다가 들어간다. 소리는 없음.
+//   허락 대기: 그 앱이 앞으로 오거나 에이전트가 다시 움직일 때까지 남음
+//   작업 끝남 4.5초 · 연결·충전기·한도 2.5초
+
+struct NotchAlert: Identifiable, Equatable {
+    enum Kind: Equatable { case agentDone, agentWaiting, device, charger, limit }
+    let id = UUID()
+    let kind: Kind
+    let title: String
+    let subtitle: String
+    var service: String? = nil          // 로고 (Claude · ChatGPT(Codex) · Gemini(Antigravity))
+    var device: BatteryDevice? = nil    // 배터리 고리
+    var tint: Color = .white            // 제목 색
+    var appPath: String? = nil          // 누르면 앞으로 가져올 앱 (신호가 온 바로 그 앱)
+    var session: String? = nil          // 같은 작업의 허락 대기를 지우려고
+    var duration: TimeInterval? = nil   // nil이면 직접 처리할 때까지
+    let created = Date()
+}
+
+/// 각 도구의 훅이 hooks/notch-hook.sh로 떨군 파일을 읽어 알림으로 바꿈
+enum AgentEvents {
+    static let dir = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/NotchIsland/events"
+
+    struct Event { let tool: String; let event: String; let appPath: String?; let json: [String: Any] }
+
+    /// 쌓인 파일을 읽고 지움 (2분 넘은 건 버림)
+    static func drain() -> [Event] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
+        var out: [Event] = []
+        for n in names.sorted() where n.hasSuffix(".evt") {
+            let path = dir + "/" + n
+            defer { try? fm.removeItem(atPath: path) }
+            if let t = Double(n.split(separator: "-").first ?? ""), Date().timeIntervalSince1970 - t > 120 { continue }
+            guard let data = fm.contents(atPath: path), let nl = data.firstIndex(of: 0x0A) else { continue }
+            let head = String(decoding: data[..<nl], as: UTF8.self).components(separatedBy: "\t")
+            guard head.count >= 2 else { continue }
+            let json = (try? JSONSerialization.jsonObject(with: data[(nl + 1)...])) as? [String: Any] ?? [:]
+            let app = head.count >= 3 && !head[2].isEmpty ? head[2] : nil
+            out.append(Event(tool: head[0], event: head[1], appPath: app, json: json))
+        }
+        return out
+    }
+}
+
+/// 블루투스 기기 연결 · 전원(충전기) 변화를 시스템에서 바로 받음 (주기적으로 묻지 않음)
+final class ConnectionWatcher: NSObject {
+    var onBluetoothConnect: ((String) -> Void)?
+    var onPowerChange: (() -> Void)?
+    private var started = Date()
+    private var btNote: IOBluetoothUserNotification?
+
+    func start() {
+        started = Date()
+        btNote = IOBluetoothDevice.register(forConnectNotifications: self, selector: #selector(connected(_:device:)))
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        if let src = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let me = Unmanaged<ConnectionWatcher>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { me.onPowerChange?() }
+        }, ctx)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+        }
+    }
+
+    @objc func connected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        // 등록하자마자 이미 연결된 기기들도 한 번씩 알려줘서, 처음 10초는 무시
+        guard Date().timeIntervalSince(started) > 10 else { return }
+        // 이 알림은 메인 스레드가 아닌 곳에서 와서, 메인으로 넘긴 뒤 처리 (그냥 부르면 앱이 강제 종료됨: 실제로 3번 겪음)
+        let name = device.name ?? ""
+        DispatchQueue.main.async { [weak self] in self?.onBluetoothConnect?(name) }
+    }
+}
 
 @MainActor
 final class IslandModel: ObservableObject {
@@ -826,6 +1294,192 @@ final class IslandModel: ObservableObject {
     @Published var now = Date()
     @Published var nowPlaying: NowPlaying?
     @Published var musicStatus: MusicStatus = .idle
+    @Published var batteries: [BatteryDevice] = []
+
+    // 알림
+    @Published var alerts: [NotchAlert] = []
+    /// 노치에 그리고 있는 알림. 목록에서 지워져도 노치가 다 닫힐 때까지 들고 있음
+    /// (바로 비우면 글자가 툭 꺼진 뒤 빈 노치만 줄어들어서 한 번 끊겨 보였음: 느린 재생으로 확인)
+    @Published var shownAlert: NotchAlert?
+    private var alertShownAt: [UUID: Date] = [:]
+    /// 지금 보여줄 알림: 잠깐 뜨는 것(작업 끝남·연결·한도)을 먼저 순서대로, 없으면 가장 최근의 허락 대기
+    var currentAlert: NotchAlert? { alerts.first { $0.duration != nil } ?? alerts.last }
+    var waitingCount: Int { alerts.filter { $0.kind == .agentWaiting }.count }
+
+    func post(_ a: NotchAlert) {
+        if let s = a.session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == s } }   // 같은 작업의 이전 허락 대기는 교체
+        alerts.append(a)
+        if alerts.count > 8 { alerts.removeFirst(alerts.count - 8) }
+        Log.write("alert \(a.kind) \(a.title) · \(a.subtitle) app=\(a.appPath ?? "-")")
+    }
+    /// 매 화면 갱신마다: 보인 지 시간이 다 된 알림, 너무 오래 기다린 알림(노치를 쓰는 동안 쌓인 것) 정리
+    func tickAlerts(showing: Bool) {
+        let now = Date()
+        if let a = currentAlert, a != shownAlert {
+            if shownAlert == nil || !showing { shownAlert = a }                       // 새로 뜰 때는 노치가 열리는 움직임에 맡김
+            else { withAnimation(.easeInOut(duration: 0.25)) { shownAlert = a } }    // 떠 있는 알림이 다른 알림으로 바뀔 때는 겹쳐서 바꿈
+        }
+        if showing, let a = currentAlert, alertShownAt[a.id] == nil { alertShownAt[a.id] = now }
+        let before = alerts.count
+        alerts.removeAll { a in
+            guard let d = a.duration else { return false }
+            if let t = alertShownAt[a.id] { return now.timeIntervalSince(t) > d }
+            return now.timeIntervalSince(a.created) > 30
+        }
+        if alerts.count != before { alertShownAt = alertShownAt.filter { id, _ in alerts.contains { $0.id == id } } }
+    }
+    /// 그 앱이 앞으로 오면(노치 클릭 · 스와이프 · Cmd+Tab 무엇이든) 그 앱의 AI 알림을 지움
+    func clearAgentAlerts(appPath: String) {
+        alerts.removeAll { ($0.kind == .agentWaiting || $0.kind == .agentDone) && $0.appPath == appPath }
+    }
+    func tapAlert() {
+        guard let a = currentAlert else { return }
+        alerts.removeAll { $0.id == a.id }
+        stage = .closed
+        switch a.kind {
+        case .agentDone, .agentWaiting:
+            guard let p = a.appPath else { return }
+            alerts.removeAll { $0.appPath == p && ($0.kind == .agentWaiting || $0.kind == .agentDone) }
+            let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: p), configuration: cfg)
+        case .device, .charger:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings"), a.kind == .device { NSWorkspace.shared.open(url) }
+        case .limit:
+            if let s = a.service { openService(s) }
+        }
+    }
+
+    // AI 작업 신호 → 알림
+    func ingestAgentEvents() {
+        for e in AgentEvents.drain() { handleAgentEvent(e) }
+    }
+    private func handleAgentEvent(_ e: AgentEvents.Event) {
+        let j = e.json
+        let (service, tool): (String, String) = switch e.tool {
+            case "codex": ("ChatGPT", "Codex")
+            case "antigravity": ("Gemini", "Antigravity")
+            default: ("Claude", "Claude Code")
+        }
+        let session = (j["session_id"] ?? j["conversationId"]) as? String
+        let folder = (j["cwd"] as? String) ?? (j["workspacePaths"] as? [String])?.first ?? ""
+        let project = folder.isEmpty ? "" : URL(fileURLWithPath: folder).lastPathComponent
+        Log.write("agent event \(e.tool) \(e.event) app=\(e.appPath ?? "-") project=\(project)")
+
+        var kind: NotchAlert.Kind
+        var detail = project
+        switch (e.tool, e.event) {
+        case (_, "UserPromptSubmit"):                       // 다시 움직이기 시작함 → 그 작업의 허락 대기 지움
+            if let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session } }
+            return
+        case ("antigravity", "Stop"):
+            // 완전히 멈췄을 때만 (하위 작업이 이어지거나, 사용자가 직접 멈춘 건 빼고)
+            if (j["fullyIdle"] as? Bool) == false || (j["continuationActive"] as? Bool) == true
+                || (j["terminationReason"] as? String) == "USER_CANCELED" { return }
+            kind = .agentDone
+        case (_, "Stop"):
+            if (j["stop_hook_active"] as? Bool) == true { return }
+            kind = .agentDone
+        case ("claude", "Notification"):
+            let type = j["notification_type"] as? String
+            let msg = (j["message"] as? String ?? "").lowercased()
+            guard type == "permission_prompt" || (type == nil && msg.contains("permission")) else { return }
+            kind = .agentWaiting
+        case ("codex", "PermissionRequest"), ("claude", "PermissionRequest"):   // Claude는 Notification과 둘 다 올 수 있음 → 같은 작업이면 하나로 합쳐짐
+            kind = .agentWaiting
+            if let t = j["tool_name"] as? String { detail = project.isEmpty ? t : "\(project), \(t)" }
+        default:
+            return
+        }
+        // 이미 그 앱을 보고 있으면 띄우지 않음
+        if let p = e.appPath, NSWorkspace.shared.frontmostApplication?.bundleURL?.path == p { return }
+        if kind == .agentDone, let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session } }
+        post(NotchAlert(kind: kind,
+                        title: kind == .agentDone ? "\(tool) 작업 끝남" : "\(tool) 허락 기다리는 중",
+                        subtitle: detail,
+                        service: service,
+                        tint: kind == .agentWaiting ? Color(red: 1.0, green: 0.78, blue: 0.3) : .white,
+                        appPath: e.appPath, session: session,
+                        duration: kind == .agentDone ? 4.5 : nil))
+    }
+
+    // 기기 연결 · 충전기
+    private var recentConnectAt = Date.distantPast
+    private var connectAlerted: [String: Date] = [:]
+    private var macPowered: Bool?
+    func bluetoothConnected(_ name: String) {
+        recentConnectAt = Date()
+        Log.write("bluetooth connected \(name)")
+        // 배터리 값은 연결되고 몇 초 뒤에 나와서, 조금 기다렸다 몇 번 읽음
+        for delay in [2.5, 6.0, 12.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refreshBattery(force: true) }
+        }
+    }
+    func powerChanged() {
+        guard let mac = BatteryReader.readMac() else { return }
+        let now = mac.powered
+        if let was = macPowered, !was, now {
+            post(NotchAlert(kind: .charger, title: mac.charging ? "충전 중" : "전원 연결됨",
+                            subtitle: "\(mac.name) \(mac.ringPercent)%", device: mac, duration: 2.5))
+        }
+        macPowered = now
+        refreshBattery()
+    }
+    /// 배터리 목록이 바뀔 때: 방금 블루투스로 연결된 에어팟·헤드폰이 새로 나타났으면 알림
+    private func checkNewAudio(old: [BatteryDevice], new: [BatteryDevice]) {
+        guard Date().timeIntervalSince(recentConnectAt) < 30 else { return }
+        let oldNames = Set(old.map(\.name))
+        for d in new where d.group == .audio && !oldNames.contains(d.name) {
+            if let t = connectAlerted[d.name], Date().timeIntervalSince(t) < 60 { continue }
+            connectAlerted[d.name] = Date()
+            post(NotchAlert(kind: .device, title: d.name, subtitle: "연결됨 \(d.ringPercent)%", device: d, duration: 2.5))
+        }
+    }
+
+    // AI 한도: 창(5시간·주간 등)마다 0 / 80 / 100 단계를 기억해 두고, 단계가 바뀔 때만 알림
+    private var limitLevel: [String: Int] = [:]
+    func checkLimits() {
+        let now = Date()
+        for (s, u) in usages {
+            let wins: [(String, UsageWindow?)] = [("5시간", u.fiveHour), ("주간", u.weekly), ("일일", u.daily),
+                                                   ("\(u.modelWeeklyName ?? "모델") 주간", u.modelWeekly)]
+            for (label, w) in wins {
+                guard let w else { continue }
+                let pct = effectivePercent(w, now: now)
+                let level = pct >= 100 ? 100 : (pct >= 80 ? 80 : 0)
+                let key = s + "|" + label
+                defer { limitLevel[key] = level }
+                guard let was = limitLevel[key], was != level else { continue }   // 처음 본 값은 알리지 않음
+                let name = name(of: s)
+                let reset = resetText(w.resetsAt, now: now)
+                if level > was {
+                    post(NotchAlert(kind: .limit,
+                                    title: level == 100 ? "\(name) \(label) 한도 다 씀" : "\(name) \(label) 한도 80%",
+                                    subtitle: reset.isEmpty ? "" : "초기화 \(reset)", service: s,
+                                    tint: level == 100 ? BatteryRing.red : Color(red: 1.0, green: 0.62, blue: 0.2),
+                                    duration: 2.5))
+                } else if was == 100 {
+                    post(NotchAlert(kind: .limit, title: "\(name) 다시 쓸 수 있어", subtitle: "\(label) 한도 초기화",
+                                    service: s, tint: BatteryRing.green, duration: 2.5))
+                }
+            }
+        }
+    }
+    /// 배터리 위젯 순서 (기기 종류 단위)
+    @Published var batteryOrder: [BatteryGroup] = {
+        let saved = (UserDefaults.standard.stringArray(forKey: "batteryOrder") ?? []).compactMap(BatteryGroup.init(rawValue:))
+        return saved + BatteryGroup.defaultOrder.filter { !saved.contains($0) }      // 새로 생긴 종류는 뒤에 붙임
+    }() {
+        didSet {
+            UserDefaults.standard.set(batteryOrder.map(\.rawValue), forKey: "batteryOrder")
+            publishBatteries()
+        }
+    }
+    func moveBattery(_ g: BatteryGroup, by delta: Int) {
+        guard let i = batteryOrder.firstIndex(of: g) else { return }
+        let j = i + delta
+        guard batteryOrder.indices.contains(j) else { return }
+        batteryOrder.swapAt(i, j)
+    }
     @Published var loginEnabled = SMAppService.mainApp.status == .enabled
     @Published var refreshing = false
     @Published var glassOn = UserDefaults.standard.object(forKey: "glassOn") as? Bool ?? true {
@@ -934,12 +1588,12 @@ final class IslandModel: ObservableObject {
     func size(for stage: IslandStage) -> CGSize {
         switch stage {
         case .closed:  return notchSize
-        case .minimal: return CGSize(width: notchSize.width + 240, height: notchSize.height + 44)
+        case .minimal, .alert: return CGSize(width: notchSize.width + 240, height: notchSize.height + 44)
         case .full:
             let top = notchSize.height + 14, toolbar: CGFloat = 34, bottom: CGFloat = 14, gap: CGFloat = 10
             let body: CGFloat
             if editing {
-                body = CGFloat(WidgetKind.allCases.count + 2) * 40 + 2   // +2줄: 리퀴드 글래스, AI 서비스 관리
+                body = CGFloat(WidgetKind.allCases.count + 3) * 40 + 3   // +3줄: 배터리 순서, 리퀴드 글래스, AI 서비스 관리
             } else if widgets.isEmpty {
                 body = 60
             } else {
@@ -960,6 +1614,7 @@ final class IslandModel: ObservableObject {
     // 위젯 편집
     func toggle(_ k: WidgetKind) {
         if let i = widgets.firstIndex(of: k) { widgets.remove(at: i) } else { widgets.append(k) }
+        if k == .battery { refreshBattery() }
     }
     func move(_ k: WidgetKind, by delta: Int) {
         guard let i = widgets.firstIndex(of: k) else { return }
@@ -1035,6 +1690,69 @@ final class IslandModel: ObservableObject {
         }
     }
 
+    // 배터리 — 배터리 위젯이 켜져 있을 때만 읽음 (읽기는 백그라운드에서)
+    private var batteryInFlight = false
+    // 로지텍 동글 기기: 답을 기다리느라 느릴 수 있어서 전용 줄에서 물어봄 (열려 있으면 1분, 닫혀 있으면 5분마다)
+    private let logi = LogiReader()
+    private let logiQueue = DispatchQueue(label: "notchisland.logi")
+    private var logiDevices: [BatteryDevice] = []
+    private var logiInFlight = false
+    private var logiLast = Date.distantPast
+    private var systemDevices: [BatteryDevice] = []
+    // 근처 기기(아이폰·아이패드·BLE 헤드폰): 1분마다
+    private lazy var nearby: NearbyBatteryReader = {
+        let r = NearbyBatteryReader()
+        r.onUpdate = { list in DispatchQueue.main.async { [weak self] in self?.nearbyDevices = list; self?.publishBatteries() } }
+        return r
+    }()
+    private var nearbyDevices: [BatteryDevice] = []
+    private var nearbyLast = Date.distantPast
+
+    func refreshBattery(force: Bool = false) {
+        guard widgets.contains(.battery) else { return }
+        if force { nearbyLast = .distantPast }
+        if !batteryInFlight {
+            batteryInFlight = true
+            Task {
+                let r = await Task.detached { BatteryReader.read() }.value
+                systemDevices = r.devices
+                publishBatteries()
+                batteryInFlight = false
+                // 근처 기기(블루투스 접속)는 열려 있으면 1분, 닫혀 있으면 5분마다
+                if Date().timeIntervalSince(nearbyLast) >= (stage == .closed ? 300 : 60) {
+                    nearbyLast = Date()
+                    nearby.refresh(paired: r.paired)
+                }
+            }
+        }
+        if !logiInFlight && Date().timeIntervalSince(logiLast) >= (stage == .closed ? 300 : 60) {
+            logiInFlight = true
+            logiLast = Date()
+            let reader = logi
+            logiQueue.async {
+                let list = reader.read()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if list.count != self.logiDevices.count { Log.write("battery: logitech devices \(list.count)") }
+                    self.logiDevices = list
+                    self.publishBatteries()
+                    self.logiInFlight = false
+                }
+            }
+        }
+    }
+    private func publishBatteries() {
+        // 같은 기기를 두 곳에서 읽으면 system_profiler 쪽(에어팟 왼쪽·오른쪽 등 더 자세함)을 씀
+        let names = Set(systemDevices.map(\.name))
+        let all = systemDevices + nearbyDevices.filter { !names.contains($0.name) } + logiDevices
+        func rank(_ g: BatteryGroup) -> Int { batteryOrder.firstIndex(of: g) ?? batteryOrder.count }
+        let sorted = all.sorted { (rank($0.group), $0.name) < (rank($1.group), $1.name) }
+        if sorted != batteries {
+            checkNewAudio(old: batteries, new: sorted)
+            batteries = sorted
+        }
+    }
+
     // YouTube Music — 음악 위젯이 켜져 있을 때만 읽음
     func refreshMusic() {
         guard widgets.contains(.music) else { return }
@@ -1107,7 +1825,7 @@ final class IslandModel: ObservableObject {
             old.plan = new.plan ?? old.plan
             result = old
         }
-        if usages[new.service] != result { usages[new.service] = result }
+        if usages[new.service] != result { usages[new.service] = result; checkLimits() }
     }
 }
 
@@ -1211,7 +1929,8 @@ struct IslandView: View {
 
     var body: some View {
         let s = model.size(for: model.stage)
-        let radius: CGFloat = model.stage == .closed ? 10 : (model.stage == .minimal ? 22 : 30)
+        let small = model.stage == .minimal || model.stage == .alert
+        let radius: CGFloat = model.stage == .closed ? 10 : (small ? 22 : 30)
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: model.stage == .closed ? 0 : 8,
             bottomLeadingRadius: radius,
@@ -1229,18 +1948,25 @@ struct IslandView: View {
                     .glassEffect(.regular.tint(.black.opacity(0.35)).interactive(), in: shape)
                     .opacity(solid ? 0 : 1)
 
+                // 안쪽 유리 칸들은 각자 그린다. GlassEffectContainer로 묶으면 미니멀→풀로 바뀌는 동안
+                // 내용이 왼쪽으로 쏠렸다 돌아와서(느린 재생으로 확인) 묶지 않음
                 content
+                    .environment(\.islandGlass, model.glassOn)
                     // 미니멀은 예전 간격(+6), 풀은 노치와 여유 있게(+12)
-                    .padding(.top, model.notchSize.height + (model.stage == .minimal ? 6 : 12))
+                    // 알림은 크기는 미니멀과 같지만 글자가 두 줄이라, 노치에서 조금 더 띄우고 아래 여백을 줄임
+                    .padding(.top, model.notchSize.height + (model.stage == .alert ? 11 : (small ? 6 : 12)))
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, model.stage == .alert ? 5 : 14)
                     .opacity(closed ? 0 : 1)
+                    // 글자 투명도는 스프링 대신 짧고 곧게: 스프링을 따라가면 닫히는 동안 글자가 유리 아래 흐릿하게 남아 보였음
+                    .animation(.easeOut(duration: closed ? 0.12 : 0.25), value: closed)
             }
             .frame(width: s.width, height: s.height)
             .clipShape(shape)
             .contentShape(shape)
             .onTapGesture {
                 if model.stage == .minimal { model.stage = .full; model.refreshUsage() }
+                else if model.stage == .alert { model.tapAlert() }
             }
             Spacer(minLength: 0)
         }
@@ -1256,6 +1982,7 @@ struct IslandView: View {
         switch model.stage {
         case .closed:  EmptyView()
         case .minimal: MinimalView(model: model).transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .top)))
+        case .alert:   AlertView(model: model).transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .top)))
         case .full:    full.transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
         }
     }
@@ -1283,6 +2010,7 @@ struct IslandView: View {
         case .clock:   ClockWidget(now: model.now)
         case .apps:    AppsWidget(model: model)
         case .music:   MusicWidget(model: model)
+        case .battery: BatteryWidget(model: model)
         }
     }
 
@@ -1314,6 +2042,36 @@ struct IslandView: View {
 
 // MARK: 미니멀 — 첫 번째 위젯의 요약
 
+/// 노치에서 잠깐 튀어나오는 알림 한 줄
+struct AlertView: View {
+    @ObservedObject var model: IslandModel
+    var body: some View {
+        if let a = model.shownAlert {
+            HStack(spacing: 10) {
+                Group {
+                    if let d = a.device { BatteryRing(device: d, size: 26) }
+                    else if let s = a.service { ServiceLogo(service: s, size: 20) }
+                }
+                .frame(width: 30)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(a.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(a.tint).lineLimit(1)
+                    if !a.subtitle.isEmpty {
+                        Text(a.subtitle).font(.system(size: 9.5)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                if a.kind == .agentWaiting && model.waitingCount > 1 {      // 허락 대기가 더 있으면 개수
+                    Text("+\(model.waitingCount - 1)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .id(a.id)
+            .transition(.opacity)
+            .contentShape(Rectangle())
+        }
+    }
+}
+
 struct MinimalView: View {
     @ObservedObject var model: IslandModel
     var body: some View {
@@ -1339,6 +2097,14 @@ struct MinimalView: View {
                 } else {
                     AlbumArt(size: 26)
                     Text("재생 중인 음악 없음").font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
+                }
+            case .battery:
+                ForEach(model.batteries.prefix(3)) { b in
+                    HStack(spacing: 4) {
+                        Image(systemName: b.symbol).font(.system(size: 12))
+                        Text("\(b.lowest)%").font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                            .foregroundStyle(b.powered ? BatteryRing.green : (b.isLow ? BatteryRing.red : .white))
+                    }
                 }
             case nil:
                 Text("위젯 없음").font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
@@ -1435,6 +2201,39 @@ struct AIUsageWidget: View {
 }
 
 /// 눌러서 뭔가 여는 카드: 마우스를 올리면 살짝 커지고 밝아지며 테두리가 생김
+// MARK: 리퀴드 글래스 바탕
+// 편집 화면의 "Liquid Glass" 스위치가 켜져 있으면 위젯 칸·칩·버튼 바탕을 애플 리퀴드 글래스(뒤를 실제로 휘어 보여주는 유리)로,
+// 꺼져 있으면 예전처럼 반투명 흰 판으로 그린다
+
+struct IslandGlassKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var islandGlass: Bool {
+        get { self[IslandGlassKey.self] }
+        set { self[IslandGlassKey.self] = newValue }
+    }
+}
+
+struct CardBackground<S: Shape>: ViewModifier {
+    @Environment(\.islandGlass) private var glass
+    let shape: S
+    var fill: Color = .white.opacity(0.08)   // 유리를 껐을 때 판 색
+    var tint: Color? = nil                    // 유리에 섞을 색 (예: 충전 중 초록)
+    var interactive = false                   // 누르면 유리가 반응
+    func body(content: Content) -> some View {
+        if glass {
+            content.glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+        } else {
+            content.background(fill, in: shape)
+        }
+    }
+}
+
+extension View {
+    func card(_ radius: CGFloat = 14, fill: Color = .white.opacity(0.08), tint: Color? = nil, interactive: Bool = false) -> some View {
+        modifier(CardBackground(shape: RoundedRectangle(cornerRadius: radius), fill: fill, tint: tint, interactive: interactive))
+    }
+}
+
 struct HoverCard: ViewModifier {
     var color: Color
     var enabled = true
@@ -1442,7 +2241,7 @@ struct HoverCard: ViewModifier {
     func body(content: Content) -> some View {
         let lit = enabled && hovered
         content
-            .background(.white.opacity(lit ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 14))
+            .card(fill: .white.opacity(lit ? 0.16 : 0.08), tint: lit ? color.opacity(0.18) : nil)
             .overlay(RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(color.opacity(lit ? 0.7 : 0), lineWidth: 1.2))
             .scaleEffect(lit ? 1.035 : 1)
@@ -1552,7 +2351,66 @@ struct ClockWidget: View {
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .card()
+    }
+}
+
+// MARK: 배터리 위젯
+
+struct BatteryWidget: View {
+    @ObservedObject var model: IslandModel
+    var body: some View {
+        // 기기마다 같은 너비의 칸을 주고 그 가운데에 고리를 놓음 → 가운데 정렬로 양옆까지 고르게 채움
+        HStack(spacing: 0) {
+            ForEach(model.batteries) { b in
+                BatteryRing(device: b, size: 42)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 음악 칸처럼 마우스를 올리면 살짝 커지고, 누르면 시스템 설정 → 블루투스를 연다
+        // 색은 블루투스 파랑: 고리의 초록(정상)·빨강(부족)과 겹치지 않게
+        .modifier(HoverCard(color: Color(red: 0.04, green: 0.52, blue: 1.0), enabled: !model.editing))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !model.editing, let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") else { return }
+            model.stage = .closed
+            NSWorkspace.shared.open(url)
+        }
+        .help("눌러서 블루투스 설정 열기")
+    }
+}
+
+/// 애플 배터리 위젯처럼: 기기 아이콘을 고리가 감싸고, 고리 길이 = 남은 양, 색 = 상태 (글자 없음)
+///   일반: 초록 · 20% 이하: 빨강 · 충전 중: 초록 + 번개 (전원만 연결돼 충전을 멈췄으면 플러그)
+struct BatteryRing: View {
+    static let green = Color(red: 0.30, green: 0.85, blue: 0.39)
+    static let red = Color(red: 1.0, green: 0.27, blue: 0.23)
+    let device: BatteryDevice
+    var size: CGFloat = 44
+    var body: some View {
+        let line = size * 0.1
+        let pct = Double(device.ringPercent) / 100
+        ZStack {
+            Circle().stroke(.white.opacity(0.14), lineWidth: line)
+            Circle()
+                .trim(from: 0, to: max(pct, 0.02))
+                .stroke(device.isLow ? Self.red : Self.green, style: StrokeStyle(lineWidth: line, lineCap: .round))
+                .rotationEffect(.degrees(-90))                       // 12시 방향에서 시작해 시계 방향
+                .animation(.easeInOut(duration: 0.4), value: device.ringPercent)
+            Image(systemName: device.symbol).font(.system(size: size * 0.38))
+            if device.powered {                                   // 충전 표시: 고리 위쪽 가운데
+                Image(systemName: device.charging ? "bolt.fill" : "powerplug.fill")
+                    .font(.system(size: size * 0.2, weight: .bold))
+                    .foregroundStyle(Self.green)
+                    .padding(2)
+                    .background(Circle().fill(.black))
+                    .offset(y: -size / 2)
+            }
+        }
+        .frame(width: size, height: size)
+        .help(device.tooltip)
     }
 }
 
@@ -1579,7 +2437,7 @@ struct AppsWidget: View {
             Button { model.pickApps() } label: {
                 Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
                     .frame(width: 38, height: 38)
-                    .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .card(10, fill: .white.opacity(0.12), interactive: true)
             }.buttonStyle(.plain).help("앱 추가")
             if model.apps.isEmpty {
                 Text("+를 눌러 자주 쓰는 앱을 추가해줘 · 우클릭하면 제거")
@@ -1589,7 +2447,7 @@ struct AppsWidget: View {
         }
         .padding(.horizontal, 11)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .card()
     }
 }
 
@@ -1662,6 +2520,7 @@ struct MusicWidget: View {
 
 struct EditView: View {
     @ObservedObject var model: IslandModel
+    @State private var picked: BatteryGroup?      // 배터리 순서에서 옮기려고 고른 종류
     var body: some View {
         let ordered = model.widgets + WidgetKind.allCases.filter { !model.widgets.contains($0) }
         VStack(spacing: 0) {
@@ -1684,6 +2543,8 @@ struct EditView: View {
                 .frame(height: 40)
                 .padding(.horizontal, 12)
             }
+            Divider().overlay(.white.opacity(0.15))
+            batteryOrderRow
             Divider().overlay(.white.opacity(0.15))
             HStack(spacing: 10) {
                 Image(systemName: "drop.halffull").frame(width: 20)
@@ -1708,7 +2569,33 @@ struct EditView: View {
             .frame(height: 40)
             .padding(.horizontal, 12)
         }
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .card()
+    }
+
+    /// 배터리 위젯 순서: 아이콘을 눌러 고른 뒤 ◀ ▶로 옮김
+    var batteryOrderRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "battery.75percent").frame(width: 20)
+            Text("배터리 순서").font(.system(size: 12, weight: .medium))
+            Spacer()
+            HStack(spacing: 4) {
+                ForEach(model.batteryOrder, id: \.self) { g in
+                    Button { picked = (picked == g) ? nil : g } label: {
+                        Image(systemName: g.icon).font(.system(size: 13))
+                            .frame(width: 28, height: 26)
+                            .background(.white.opacity(picked == g ? 0.28 : 0.08), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .help(g.title)
+                }
+            }
+            Button { if let g = picked { model.moveBattery(g, by: -1) } } label: { Image(systemName: "chevron.left") }
+                .buttonStyle(.plain).disabled(picked == nil || model.batteryOrder.first == picked)
+            Button { if let g = picked { model.moveBattery(g, by: 1) } } label: { Image(systemName: "chevron.right") }
+                .buttonStyle(.plain).disabled(picked == nil || model.batteryOrder.last == picked)
+        }
+        .frame(height: 40)
+        .padding(.horizontal, 12)
     }
 }
 
@@ -1832,7 +2719,7 @@ struct Pill: View {
             Text(label).font(.system(size: 11, weight: .medium))
         }
         .padding(.horizontal, 11).padding(.vertical, 7)
-        .background(.white.opacity(0.1), in: Capsule())
+        .modifier(CardBackground(shape: Capsule(), fill: .white.opacity(0.1), interactive: true))
     }
 }
 
@@ -1895,6 +2782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var lastSecond = 0
     var tickCount = 0
     var watchers: [DirWatcher] = []
+    let connections = ConnectionWatcher()
     var stickyFull: CGSize = .zero     // 이번에 펼쳐진 동안 가장 컸던 풀 화면 크기
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -1959,16 +2847,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.tick() }
         }
         NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in
-            guard let self, self.model.stage == .minimal,
+            guard let self else { return e }
+            if self.model.stage == .alert, self.islandRect(.alert, pad: 0).contains(NSEvent.mouseLocation) {
+                self.model.tapAlert()
+                return e
+            }
+            guard self.model.stage == .minimal,
                   self.islandRect(.minimal, pad: 0).contains(NSEvent.mouseLocation) else { return e }
             self.openFull()
             return e
         }
+
+        // 노치 알림: AI 작업 신호 폴더 감시
+        try? FileManager.default.createDirectory(atPath: AgentEvents.dir, withIntermediateDirectories: true)
+        model.ingestAgentEvents()
+        if let w = DirWatcher(path: AgentEvents.dir, latency: 0.2, handler: { [weak self] in
+            MainActor.assumeIsolated { self?.model.ingestAgentEvents() }
+        }) { watchers.append(w) }
+        // 그 앱이 앞으로 오면(어떤 방법이든) 그 앱의 AI 알림을 지움
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] n in
+            guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let path = app.bundleURL?.path else { return }
+            MainActor.assumeIsolated { self?.model.clearAgentAlerts(appPath: path) }
+        }
+        // 기기 연결 · 충전기
+        connections.onBluetoothConnect = { [weak self] name in
+            MainActor.assumeIsolated { self?.model.bluetoothConnected(name) }
+        }
+        connections.onPowerChange = { [weak self] in
+            MainActor.assumeIsolated { self?.model.powerChanged() }
+        }
+        connections.start()
+        model.powerChanged()          // 지금 전원 상태를 기억 (알림은 안 띄움)
     }
 
     func openFull() {
         model.stage = .full
         model.refreshUsage()          // 60초 넘었으면 새로 불러옴
+        model.refreshBattery()
     }
 
     func islandRect(_ stage: IslandStage, pad: CGFloat) -> NSRect {
@@ -1987,8 +2904,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.now = Date()
             // 음악: 노치가 열려 있으면 1초마다, 닫혀 있으면 3초마다
             if model.stage != .closed || sec % 3 == 0 { model.refreshMusic() }
+            // 배터리: 노치가 열려 있으면 3초마다(실시간), 닫혀 있으면 화면에 안 보이니 1분마다만 (CPU·메모리 절약)
+            if sec % (model.stage == .closed ? 60 : 3) == 0 { model.refreshBattery() }
             // 실시간: 파일 감시가 놓친 것까지 주기적으로 다시 확인
             if sec % 5 == 0  { model.refresh("ChatGPT", minInterval: 4) }    // 내 맥의 파일이라 가벼움
+            if sec % 5 == 0  { model.ingestAgentEvents() }   // AI 작업 신호: 폴더 감시가 놓쳤을 때를 위한 안전장치 (빈 폴더라 가벼움)
             if sec % 10 == 0 { model.refresh("Gemini", minInterval: 9) }     // 내 맥의 Antigravity
             if sec % 300 == 0 { model.refresh("Claude", minInterval: 290) }  // 5분마다 (자주 물으면 서버가 거절함)
             if sec % 60 == 0 {                                               // API 잔액형은 1분마다
@@ -1999,11 +2919,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if debugStage != nil { panel.ignoresMouseEvents = true; return }   // 디버그: 단계 고정
+        model.tickAlerts(showing: model.stage == .alert)
+        if tickCount % 300 == 0 { model.checkLimits() }    // 5초마다: 초기화 시간이 지나 한도가 풀렸는지
         if model.stage != .full { stickyFull = .zero }     // 코드로 닫았을 때도 기억한 크기 초기화
 
         switch model.stage {
         case .closed:
-            if islandRect(.closed, pad: 6).contains(m) { model.stage = .minimal }
+            if model.currentAlert != nil { model.stage = .alert }          // 알림이 있으면 먼저 보여줌
+            else if islandRect(.closed, pad: 6).contains(m) { model.stage = .minimal }
+        case .alert:
+            if model.currentAlert == nil { model.stage = .closed }
         case .minimal:
             if !islandRect(.minimal, pad: 14).contains(m) { model.stage = .closed }
         case .full:

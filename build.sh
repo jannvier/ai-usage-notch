@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP="NotchIsland"
-VERSION="0.4.0"
+VERSION="0.5.0"
 BUNDLE="build/$APP.app"
 
 rm -rf "$BUNDLE"
@@ -34,6 +34,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>NSAppleEventsUsageDescription</key><string>Chrome에서 재생 중인 YouTube Music 곡 정보를 보여주고 재생 버튼을 누르기 위해 필요해요.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>근처 아이폰·아이패드·헤드폰의 배터리 남은 양을 노치에 보여주기 위해 필요해요.</string>
 </dict>
 </plist>
 EOF
@@ -50,8 +51,14 @@ else
   cp design/AppIcon.icns "$BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
+# 노치 알림 훅 스크립트 (Claude Code · Codex · Antigravity 훅이 이 파일을 부름)
+cp hooks/notch-hook.sh "$BUNDLE/Contents/Resources/notch-hook.sh"
+chmod +x "$BUNDLE/Contents/Resources/notch-hook.sh"
+
 # 3) 임시 서명 (애플 실리콘은 서명이 없으면 실행이 안 됨. 애플 공증은 안 된 상태)
-codesign --force --deep --sign - "$BUNDLE"
+#    -r: "번들 ID가 같으면 같은 앱"이라는 조건을 붙인다. 이게 없으면 맥이 파일 지문(cdhash)으로 앱을 알아봐서
+#        새로 빌드·업데이트할 때마다 블루투스 같은 허용을 다시 묻는다 (실험으로 확인)
+codesign --force --deep --sign - -r="designated => identifier \"local.demo.notchisland\"" "$BUNDLE"
 
 if [[ "$1" == "release" ]]; then
   rm -f "build/$APP.zip"
