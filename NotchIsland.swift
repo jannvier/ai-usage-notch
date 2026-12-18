@@ -2603,7 +2603,7 @@ struct BatteryWidget: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 음악 칸처럼 마우스를 올리면 살짝 커지고, 누르면 시스템 설정 → 블루투스를 연다
-        // 색은 블루투스 파랑: 고리의 초록(정상)·빨강(부족)과 겹치지 않게
+        // 색은 블루투스 파랑: 고리의 초록(충전)·빨강(부족)과 겹치지 않게
         .modifier(HoverCard(color: Color(red: 0.04, green: 0.52, blue: 1.0), enabled: !model.editing))
         .contentShape(Rectangle())
         .onTapGesture {
@@ -2616,7 +2616,7 @@ struct BatteryWidget: View {
 }
 
 /// 애플 배터리 위젯처럼: 기기 아이콘을 고리가 감싸고, 고리 길이 = 남은 양, 색 = 상태 (글자 없음)
-///   일반: 초록 · 20% 이하: 빨강 · 충전 중: 초록 + 번개 (전원만 연결돼 충전을 멈췄으면 플러그)
+///   일반: 흰색 · 20% 이하: 빨강 · 충전 중: 초록 + 번개 (전원만 연결돼 충전을 멈췄으면 초록 + 플러그)
 struct BatteryRing: View {
     static let green = Color(red: 0.30, green: 0.85, blue: 0.39)
     static let red = Color(red: 1.0, green: 0.27, blue: 0.23)
@@ -2629,7 +2629,7 @@ struct BatteryRing: View {
             Circle().stroke(.white.opacity(0.14), lineWidth: line)
             Circle()
                 .trim(from: 0, to: max(pct, 0.02))
-                .stroke(device.isLow ? Self.red : Self.green, style: StrokeStyle(lineWidth: line, lineCap: .round))
+                .stroke(device.powered ? Self.green : (device.isLow ? Self.red : .white), style: StrokeStyle(lineWidth: line, lineCap: .round))
                 .rotationEffect(.degrees(-90))                       // 12시 방향에서 시작해 시계 방향
                 .animation(.easeInOut(duration: 0.4), value: device.ringPercent)
             Image(systemName: device.symbol).font(.system(size: size * 0.38))
