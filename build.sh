@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP="NotchIsland"
-VERSION="0.5.2"
+VERSION="0.5.3"
 BUNDLE="build/$APP.app"
 
 rm -rf "$BUNDLE"
