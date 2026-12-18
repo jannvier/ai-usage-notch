@@ -52,6 +52,7 @@ struct AIUsage: Codable, Equatable {
     var balance: String?         // 크레딧/잔액형 서비스 (예: "$12.30")
     var balanceLabel: String?    // "잔액", "사용" 등
     var needsConnect: Bool?      // 사용자가 "연결하기"를 눌러야 함
+    var needsLogin: Bool?        // Claude Code가 로그아웃됨 → "로그인" 버튼을 보여줌
 
     var hasData: Bool { fiveHour != nil || weekly != nil || daily != nil || balance != nil }
 }
@@ -132,6 +133,20 @@ func findKey(_ key: String, in any: Any) -> Any? {
     return nil
 }
 
+/// 맥이 "진짜로" 깨어 있는지. 잠든 맥도 1분마다 5초쯤 몰래 깨서(다크 웨이크) 타이머가 돌기 때문에 따로 확인한다.
+enum MacAwake {
+    static var asleep = false
+    static var wokeAt = Date.distantPast
+    static func willSleep() { asleep = true }
+    static func didWake() { asleep = false; wokeAt = Date() }
+    /// 화면이 켜져 있고, 깬 지 15초가 지났을 때만 true (깬 직후엔 인터넷이 아직 안 붙어 있음)
+    static var ready: Bool {
+        let d = CGMainDisplayID()
+        return !asleep && d != kCGNullDirectDisplay && CGDisplayIsAsleep(d) == 0
+            && Date().timeIntervalSince(wokeAt) > 15
+    }
+}
+
 // MARK: Claude — Claude Code 로그인 정보(키체인)로 사용량 조회
 
 enum ClaudeProvider {
@@ -175,6 +190,7 @@ enum ClaudeProvider {
     struct Cred { let token: String; let expires: Date?; let plan: String? }
     static var cred: Cred?
     static var keychainBlocked = false     // 거부되면 자동으로는 다시 묻지 않음 (새로고침 버튼으로만)
+    static var loggedOut = false           // Claude Code가 로그아웃돼서 키체인의 토큰이 비어 있음
 
     static func loadCred(manual: Bool) -> Cred? {
         if let c = cred, (c.expires ?? .distantFuture) > Date() { return c }
@@ -187,6 +203,9 @@ enum ClaudeProvider {
             return nil
         }
         keychainBlocked = false
+        // 로그아웃하면 항목은 남고 토큰만 빈 글자가 된다 → CLI로 갱신해도 소용없으니 다시 로그인 안내
+        loggedOut = token.isEmpty
+        if loggedOut { Log.write("claude logged out (empty token)"); return nil }
         let exp = num(oauth["expiresAt"]).map { Date(timeIntervalSince1970: $0 / 1000) }
         cred = Cred(token: token, expires: exp,
                     plan: prettyPlan(sub: oauth["subscriptionType"] as? String, tier: oauth["rateLimitTier"] as? String))
@@ -226,12 +245,19 @@ enum ClaudeProvider {
         return nil
     }
 
+    // 갱신하면 서버가 옛 토큰을 버리고 새 토큰을 준다. 그 사이에 맥이 잠들거나 CLI를 끄면 새 토큰을 못 받아서
+    // Claude Code가 통째로 로그아웃되는 것으로 보인다 (2026-12-17 기록: 잠들기 시작한 2초 뒤 갱신 → 1분 뒤 토큰이 비워짐).
+    // 그래서 맥이 깨어 있을 때만 부르고, 도는 동안 자동 잠자기를 막고, 오래 걸려도 바로 끄지 않는다.
+    static var cliProcess: Process?
+    static var cliStarted = Date.distantPast
     static func refreshViaCLI() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = ["/opt/homebrew/bin/claude", "/usr/local/bin/claude", home + "/.local/bin/claude", home + "/.claude/local/claude"]
-        guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            Log.write("claude cli not found"); return false
+        if let old = cliProcess, old.isRunning {
+            if Date().timeIntervalSince(cliStarted) < 1200 { return false }      // 아직 도는 중이면 기다림 (새로고침 버튼도)
+            old.terminate(); Log.write("claude cli stuck, ended")
         }
+        let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Claude 토큰 갱신")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        guard let bin = cliPath() else { Log.write("claude cli not found"); return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
         p.arguments = ["-p", "--model", "haiku", "reply with: ok"]
@@ -241,23 +267,66 @@ enum ClaudeProvider {
         p.environment = env
         p.standardOutput = Pipe(); p.standardError = Pipe()
         do { try p.run() } catch { Log.write("claude cli run error"); return false }
-        let deadline = Date().addingTimeInterval(90)
-        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
-        if p.isRunning { p.terminate(); Log.write("claude cli timeout"); return false }
+        cliProcess = p; cliStarted = Date()
+        let deadline = ProcessInfo.processInfo.systemUptime + 90      // 잠든 시간은 빼고 셈
+        while p.isRunning && ProcessInfo.processInfo.systemUptime < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        if p.isRunning { Log.write("claude cli slow (left running)"); return false }
         Log.write("claude cli refresh exit \(p.terminationStatus)")
         return p.terminationStatus == 0
+    }
+
+    static func cliPath() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return ["/opt/homebrew/bin/claude", "/usr/local/bin/claude", home + "/.local/bin/claude", home + "/.claude/local/claude"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    // 노치의 "로그인" 버튼: 터미널 대신 이 앱이 `claude auth login`을 실행한다.
+    // CLI가 브라우저에 승인 화면을 열고, 승인하면 스스로 키체인에 저장한 뒤 끝난다. (최대 5분 기다림)
+    static var loginProcess: Process?
+    static func login() -> Bool {
+        guard let bin = cliPath() else { Log.write("claude cli not found"); return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["auth", "login"]
+        p.currentDirectoryURL = FileManager.default.temporaryDirectory
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        p.environment = env
+        p.standardInput = Pipe()                  // 열어 둔 채로 (CLI가 "코드 붙여넣기"를 기다리며 살아 있게)
+        p.standardOutput = FileHandle.nullDevice  // 출력에 로그인 주소가 있어서 읽지도 기록하지도 않음
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { Log.write("claude login run error"); return false }
+        loginProcess = p
+        Log.write("claude login started")
+        let deadline = Date().addingTimeInterval(300)
+        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        if p.isRunning { p.terminate(); Log.write("claude login timeout"); return false }
+        Log.write("claude login exit \(p.terminationStatus)")
+        if p.terminationStatus == 0 { cred = nil; loggedOut = false; lastCLIRefresh = .distantPast }
+        return p.terminationStatus == 0
+    }
+    static func cancelLogin() {
+        if let p = loginProcess, p.isRunning { p.terminate(); Log.write("claude login cancelled") }
     }
 
     static func fetch(manual: Bool = false) async -> AIUsage {
         var u = AIUsage(service: "Claude")
         var loaded = loadCred(manual: manual)
-        if let c = loaded, let exp = c.expires, exp < Date().addingTimeInterval(180),
+        if let c = loaded, let exp = c.expires, exp < Date().addingTimeInterval(180), !MacAwake.ready {
+            if exp < Date() {
+                cred = nil
+                u.error = "잠시 뒤 자동 갱신"; Log.write("claude refresh deferred (mac asleep)"); return u
+            }
+        } else if let c = loaded, let exp = c.expires, exp < Date().addingTimeInterval(180),
            manual || Date().timeIntervalSince(lastCLIRefresh) > 1200 {
             lastCLIRefresh = Date()
             if refreshViaCLI() { cred = nil; loaded = loadCred(manual: true) }
         }
         guard let c = loaded else {
-            u.error = keychainBlocked ? "키체인 거부됨 · 새로고침으로 다시 시도" : "토큰 만료 · Claude Code 한 번 실행"
+            u.error = keychainBlocked ? "키체인 거부됨 · 새로고침으로 다시 시도"
+                    : loggedOut ? "로그아웃됨" : "토큰 만료 · Claude Code 한 번 실행"
+            if loggedOut && !keychainBlocked { u.needsLogin = true }
             return u
         }
         let token = c.token
@@ -765,6 +834,7 @@ enum BatteryReader {
 
 final class NearbyBatteryReader: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var onUpdate: (([BatteryDevice]) -> Void)?           // 전용 줄에서 불림
+    var onWillConnect: ((String) -> Void)?               // 배터리를 읽으려고 접속하기 직전 (전용 줄에서 불림)
 
     private let q = DispatchQueue(label: "notchisland.ble")
     private var cm: CBCentralManager?
@@ -809,6 +879,7 @@ final class NearbyBatteryReader: NSObject, CBCentralManagerDelegate, CBPeriphera
         doneThisRound.insert(p.identifier)
         busy[p.identifier] = (p, nil, nil)
         p.delegate = self
+        onWillConnect?(name)
         cm.connect(p)
     }
 
@@ -1260,7 +1331,7 @@ enum AgentEvents {
 
 /// 블루투스 기기 연결 · 전원(충전기) 변화를 시스템에서 바로 받음 (주기적으로 묻지 않음)
 final class ConnectionWatcher: NSObject {
-    var onBluetoothConnect: ((String) -> Void)?
+    var onBluetoothConnect: ((_ name: String, _ isAudio: Bool) -> Void)?
     var onPowerChange: (() -> Void)?
     private var started = Date()
     private var btNote: IOBluetoothUserNotification?
@@ -1283,7 +1354,8 @@ final class ConnectionWatcher: NSObject {
         guard Date().timeIntervalSince(started) > 10 else { return }
         // 이 알림은 메인 스레드가 아닌 곳에서 와서, 메인으로 넘긴 뒤 처리 (그냥 부르면 앱이 강제 종료됨: 실제로 3번 겪음)
         let name = device.name ?? ""
-        DispatchQueue.main.async { [weak self] in self?.onBluetoothConnect?(name) }
+        let isAudio = device.deviceClassMajor == BluetoothDeviceClassMajor(kBluetoothDeviceClassMajorAudio)
+        DispatchQueue.main.async { [weak self] in self?.onBluetoothConnect?(name, isAudio) }
     }
 }
 
@@ -1403,11 +1475,16 @@ final class IslandModel: ObservableObject {
     }
 
     // 기기 연결 · 충전기
-    private var recentConnectAt = Date.distantPast
+    private var recentConnectAt: [String: Date] = [:]     // 방금 진짜로 연결된 오디오 기기
+    private var selfConnectAt: [String: Date] = [:]       // 이 앱이 배터리를 읽으려고 접속한 시각
     private var connectAlerted: [String: Date] = [:]
     private var macPowered: Bool?
-    func bluetoothConnected(_ name: String) {
-        recentConnectAt = Date()
+    func bluetoothConnected(_ name: String, isAudio: Bool) {
+        // 배터리를 읽으려고 이 앱이 접속해도 시스템은 "연결됨"이라고 알려준다. 거기에 또 반응하면
+        // 읽기 → 연결 알림 → 다시 읽기가 끝없이 반복되므로, 오디오 기기가 스스로 연결된 것만 받는다
+        guard isAudio else { return }
+        if let t = selfConnectAt[name], Date().timeIntervalSince(t) < 20 { return }
+        recentConnectAt[name] = Date()
         Log.write("bluetooth connected \(name)")
         // 배터리 값은 연결되고 몇 초 뒤에 나와서, 조금 기다렸다 몇 번 읽음
         for delay in [2.5, 6.0, 12.0] {
@@ -1426,9 +1503,9 @@ final class IslandModel: ObservableObject {
     }
     /// 배터리 목록이 바뀔 때: 방금 블루투스로 연결된 에어팟·헤드폰이 새로 나타났으면 알림
     private func checkNewAudio(old: [BatteryDevice], new: [BatteryDevice]) {
-        guard Date().timeIntervalSince(recentConnectAt) < 30 else { return }
         let oldNames = Set(old.map(\.name))
         for d in new where d.group == .audio && !oldNames.contains(d.name) {
+            guard let c = recentConnectAt[d.name], Date().timeIntervalSince(c) < 30 else { continue }
             if let t = connectAlerted[d.name], Date().timeIntervalSince(t) < 60 { continue }
             connectAlerted[d.name] = Date()
             post(NotchAlert(kind: .device, title: d.name, subtitle: "연결됨 \(d.ringPercent)%", device: d, duration: 2.5))
@@ -1565,6 +1642,19 @@ final class IslandModel: ObservableObject {
         refresh("Claude", minInterval: 0)
     }
 
+    // Claude 카드의 "로그인" 버튼
+    @Published var claudeLoggingIn = false
+    func loginClaude() {
+        guard !claudeLoggingIn else { return }
+        claudeLoggingIn = true
+        Task {
+            _ = await Task.detached { ClaudeProvider.login() }.value
+            claudeLoggingIn = false
+            refresh("Claude", minInterval: 0)
+        }
+    }
+    func cancelClaudeLogin() { ClaudeProvider.cancelLogin() }
+
     // AI 사용량 위젯 높이: 한 줄에 3칸, 최대 3줄
     // 카드 안에 한도 줄이 3개(예: Claude의 Fable 주간)인 칸이 있는 줄만 더 높게
     static let cardHeight: CGFloat = 134, tallCardHeight: CGFloat = 170, cardGap: CGFloat = 8
@@ -1665,6 +1755,10 @@ final class IslandModel: ObservableObject {
             var u = AIUsage(service: "Claude"); u.needsConnect = true
             merge(u); return
         }
+        if service == "Claude", let d = debugStage, d.hasPrefix("login") {     // 디버그: 로그인 버튼 화면 확인용
+            var u = AIUsage(service: "Claude"); u.error = "로그아웃됨"; u.needsLogin = true
+            usages["Claude"] = u; claudeLoggingIn = d.contains("wait"); return
+        }
         inFlight.insert(service)
         refreshing = true
         lastAttempt[service] = now
@@ -1703,6 +1797,7 @@ final class IslandModel: ObservableObject {
     private lazy var nearby: NearbyBatteryReader = {
         let r = NearbyBatteryReader()
         r.onUpdate = { list in DispatchQueue.main.async { [weak self] in self?.nearbyDevices = list; self?.publishBatteries() } }
+        r.onWillConnect = { name in DispatchQueue.main.async { [weak self] in self?.selfConnectAt[name] = Date() } }
         return r
     }()
     private var nearbyDevices: [BatteryDevice] = []
@@ -1822,6 +1917,7 @@ final class IslandModel: ObservableObject {
         var result = new
         if !new.hasData, var old = usages[new.service], old.hasData {
             old.error = new.error
+            old.needsLogin = new.needsLogin
             old.plan = new.plan ?? old.plan
             result = old
         }
@@ -2180,11 +2276,15 @@ struct AIUsageWidget: View {
                         ForEach(row, id: \.self) { s in
                             UsageCard(service: s, name: model.name(of: s), usage: model.usages[s], now: model.now,
                                       onConnect: { model.connectClaude() },
+                                      loggingIn: s == "Claude" && model.claudeLoggingIn,
+                                      onLogin: { model.loginClaude() }, onCancelLogin: { model.cancelClaudeLogin() },
                                       clickable: IslandModel.serviceLaunch[s] != nil && !model.editing
-                                                 && model.usages[s]?.needsConnect != true)
+                                                 && model.usages[s]?.needsConnect != true
+                                                 && model.usages[s]?.needsLogin != true)
                                 .contentShape(Rectangle())
-                                .onTapGesture {      // "연결하기" 버튼은 버튼이 먼저 받음
-                                    guard !model.editing, model.usages[s]?.needsConnect != true else { return }
+                                .onTapGesture {      // "연결하기"·"로그인" 버튼은 버튼이 먼저 받음
+                                    guard !model.editing, model.usages[s]?.needsConnect != true,
+                                          model.usages[s]?.needsLogin != true else { return }
                                     model.openService(s)
                                 }
                                 .help(IslandModel.serviceLaunch[s] == nil ? "" : "눌러서 \(model.name(of: s)) 열기")
@@ -2256,6 +2356,9 @@ struct UsageCard: View {
     let usage: AIUsage?
     let now: Date
     var onConnect: () -> Void = {}
+    var loggingIn = false          // "로그인"을 눌러 브라우저 승인을 기다리는 중
+    var onLogin: () -> Void = {}
+    var onCancelLogin: () -> Void = {}
     var clickable = false          // 눌러서 앱을 열 수 있는 카드면 마우스를 올렸을 때 반응
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -2280,6 +2383,10 @@ struct UsageCard: View {
                 Text("허용 창이 뜨면 \"항상 허용\"을 눌러줘")
                     .font(.system(size: 8)).foregroundStyle(.white.opacity(0.45)).lineLimit(2)
                 Spacer(minLength: 0)
+            } else if usage?.needsLogin == true {
+                // 로그아웃됨: 터미널 대신 여기서 로그인 (브라우저에 승인 화면이 열림)
+                ClaudeLoginBody(loggingIn: loggingIn, color: serviceColor(service),
+                                onLogin: onLogin, onCancel: onCancelLogin)
             } else if let u = usage, u.hasData {
                 if let b = u.balance {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -2307,6 +2414,28 @@ struct UsageCard: View {
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .modifier(HoverCard(color: serviceColor(service), enabled: clickable))
+    }
+}
+
+// Claude 카드가 로그아웃됐을 때의 내용: 위에 상태와 설명, 맨 아래 넓은 버튼
+struct ClaudeLoginBody: View {
+    let loggingIn: Bool
+    let color: Color
+    let onLogin: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        Text(loggingIn ? "브라우저에서 승인 기다리는 중…" : "로그아웃됨")
+            .font(.system(size: 10, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+            .padding(.top, 2)
+        Text(loggingIn ? "승인하면 자동으로 바뀌어" : "다시 로그인하면 사용량이 보여")
+            .font(.system(size: 9)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
+        Spacer(minLength: 0)
+        Button(action: loggingIn ? onCancel : onLogin) {
+            Text(loggingIn ? "취소" : "로그인").font(.system(size: 11, weight: .semibold))
+                .frame(maxWidth: .infinity).padding(.vertical, 6)
+                .background(loggingIn ? .white.opacity(0.12) : color.opacity(0.45), in: Capsule())
+        }.buttonStyle(.plain)
     }
 }
 
@@ -2871,9 +3000,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let path = app.bundleURL?.path else { return }
             MainActor.assumeIsolated { self?.model.clearAgentAlerts(appPath: path) }
         }
+        // 잠자기 상태 기억 (잠든 동안엔 Claude 토큰을 갱신하지 않음) · 깨면 잠깐 뒤 다시 확인
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in MacAwake.willSleep() }
+        for n in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wsnc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                MacAwake.didWake()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                    MainActor.assumeIsolated { self?.model.refresh("Claude", minInterval: 5) }
+                }
+            }
+        }
         // 기기 연결 · 충전기
-        connections.onBluetoothConnect = { [weak self] name in
-            MainActor.assumeIsolated { self?.model.bluetoothConnected(name) }
+        connections.onBluetoothConnect = { [weak self] name, isAudio in
+            MainActor.assumeIsolated { self?.model.bluetoothConnected(name, isAudio: isAudio) }
         }
         connections.onPowerChange = { [weak self] in
             MainActor.assumeIsolated { self?.model.powerChanged() }
