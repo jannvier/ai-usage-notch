@@ -1489,7 +1489,7 @@ final class IslandModel: ObservableObject {
         if e.nested { return }
 
         var kind: NotchAlert.Kind
-        var detail = project
+        var asked = ""          // 허락을 구하는 도구 이름 (예: Bash)
         switch (e.tool, e.event) {
         case (_, "UserPromptSubmit"):                       // 다시 움직이기 시작함 → 그 작업의 허락 대기 지움
             if let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session }; heldWaiting[session] = nil }
@@ -1509,16 +1509,18 @@ final class IslandModel: ObservableObject {
             kind = .agentWaiting
         case ("codex", "PermissionRequest"), ("claude", "PermissionRequest"):   // Claude는 Notification과 둘 다 올 수 있음 → 같은 작업이면 하나로 합쳐짐
             kind = .agentWaiting
-            if let t = j["tool_name"] as? String { detail = project.isEmpty ? t : "\(project), \(t)" }
+            if let t = j["tool_name"] as? String { asked = t }
         default:
             return
         }
         // 이미 그 앱을 보고 있으면 띄우지 않음
         if let p = e.appPath, NSWorkspace.shared.frontmostApplication?.bundleURL?.path == p { return }
         if kind == .agentDone, let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session }; heldWaiting[session] = nil }
+        // 여러 작업을 동시에 돌릴 때 어느 작업인지 먼저 보이게: 윗줄은 작업 폴더 이름, 아랫줄은 도구 이름
+        let who = project.isEmpty ? tool : project
         let alert = NotchAlert(kind: kind,
-                        title: kind == .agentDone ? "\(tool) 작업 끝남" : "\(tool) 허락 기다리는 중",
-                        subtitle: detail,
+                        title: kind == .agentDone ? "\(who) 작업 끝남" : "\(who) 허락 기다리는 중",
+                        subtitle: (project.isEmpty ? "" : tool) + (asked.isEmpty ? "" : (project.isEmpty ? asked : ", \(asked)")),
                         service: service,
                         tint: kind == .agentWaiting ? Color(red: 1.0, green: 0.78, blue: 0.3) : .white,
                         appPath: e.appPath, session: session,
