@@ -750,11 +750,31 @@ struct BatteryDevice: Identifiable, Equatable {
 
 enum BatteryReader {
     /// devices: 배터리를 아는 기기 · paired: 이 맥과 짝지어진 모든 블루투스 기기 이름과 종류 (근처 기기 읽기에서 씀)
-    static func read() -> (devices: [BatteryDevice], paired: [String: BatteryDevice.Kind]) {
+    /// wired: 이 맥에 케이블(USB)로 꽂혀 있는 아이폰·아이패드 종류
+    static func read() -> (devices: [BatteryDevice], paired: [String: BatteryDevice.Kind], wired: Set<BatteryDevice.Kind>) {
         var list: [BatteryDevice] = []
         if let mac = readMac() { list.append(mac) }
         let bt = readBluetooth()
-        return (list + bt.devices, bt.paired)
+        return (list + bt.devices, bt.paired, wiredApple())
+    }
+
+    // 아이폰·아이패드는 블루투스로 남은 양(%)만 알려주고 충전 중인지는 안 알려준다.
+    // 그래도 이 맥에 케이블로 꽂혀 있으면 맥이 전기를 주고 있는 것이므로, USB 목록을 보고 "전원 연결됨"으로 표시한다.
+    // (벽 충전기에 꽂은 건 맥이 알 방법이 없음)
+    static func wiredApple() -> Set<BatteryDevice.Kind> {
+        var out = Set<BatteryDevice.Kind>()
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) == KERN_SUCCESS else { return out }
+        defer { IOObjectRelease(it) }
+        while true {
+            let dev = IOIteratorNext(it)
+            if dev == 0 { break }
+            let name = IORegistryEntryCreateCFProperty(dev, "USB Product Name" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? String ?? ""
+            IOObjectRelease(dev)
+            if name.hasPrefix("iPhone") { out.insert(.phone) } else if name.hasPrefix("iPad") { out.insert(.tablet) }
+        }
+        return out
     }
 
     static func readMac() -> BatteryDevice? {
@@ -1887,6 +1907,7 @@ final class IslandModel: ObservableObject {
             Task {
                 let r = await Task.detached { BatteryReader.read() }.value
                 systemDevices = r.devices
+                wiredKinds = r.wired
                 publishBatteries()
                 batteryInFlight = false
                 // 근처 기기(블루투스 접속)는 열려 있으면 1분, 닫혀 있으면 5분마다
@@ -1912,10 +1933,15 @@ final class IslandModel: ObservableObject {
             }
         }
     }
+    private var wiredKinds = Set<BatteryDevice.Kind>()     // 이 맥에 케이블로 꽂힌 아이폰·아이패드
     private func publishBatteries() {
         // 같은 기기를 두 곳에서 읽으면 system_profiler 쪽(에어팟 왼쪽·오른쪽 등 더 자세함)을 씀
         let names = Set(systemDevices.map(\.name))
-        let all = systemDevices + nearbyDevices.filter { !names.contains($0.name) } + logiDevices
+        var all = systemDevices + nearbyDevices.filter { !names.contains($0.name) } + logiDevices
+        // 케이블로 꽂힌 아이폰·아이패드는 전원 표시. USB로는 이름을 알 수 없어서, 그 종류가 목록에 하나뿐일 때만 (둘이면 어느 쪽인지 모름)
+        for k in wiredKinds where all.filter({ $0.kind == k }).count == 1 {
+            if let i = all.firstIndex(where: { $0.kind == k }) { all[i].pluggedIn = true }
+        }
         func rank(_ g: BatteryGroup) -> Int { batteryOrder.firstIndex(of: g) ?? batteryOrder.count }
         let sorted = all.sorted { (rank($0.group), $0.name) < (rank($1.group), $1.name) }
         if sorted != batteries {
