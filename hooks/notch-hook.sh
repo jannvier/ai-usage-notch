@@ -9,16 +9,22 @@ if [ ! -d "$dir" ]; then cat >/dev/null 2>&1; exit 0; fi
 
 # 이 훅이 어느 앱 안에서 실행됐는지 (Claude, Antigravity, Antigravity IDE, 터미널 …) 부모 프로세스를 거슬러 찾음
 #   가장 바깥쪽 앱을 고른다 (Claude Code 프로그램 자체도 claude.app 안에 들어 있어서, 가장 안쪽을 고르면 틀림)
-app=$(ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v p="$PPID" '
+#   같이 확인: 다른 AI 도구가 이 도구를 부려서 돌린 건지 (예: Codex가 일하다가 claude 명령을 실행).
+#   그런 건 사용자가 시킨 작업이 아니라서 알림을 띄우지 않도록 "nested" 표시를 붙인다
+app=$(ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v p="$PPID" -v tool="$1" '
   { id = $1; pp[id] = $2; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, ""); cm[id] = $0 }
   END {
-    found = ""
+    found = ""; nested = ""
     for (i = 0; i < 40 && p > 1; i++) {
       k = index(cm[p], ".app/Contents/")
       if (k > 0) found = substr(cm[p], 1, k + 3)
+      a = ""
+      if (cm[p] ~ /(^|\/)codex$/) a = "codex"
+      else if (cm[p] ~ /(^|\/)claude$/) a = "claude"
+      if (a != "" && a != tool) nested = "nested"
       p = pp[p]
     }
-    print found
+    print found "\t" nested
   }')
 
 tmp="$dir/.$$.tmp"

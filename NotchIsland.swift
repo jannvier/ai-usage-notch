@@ -554,7 +554,7 @@ enum KeyProvider {
     static func fetch(id: String, key: String) async -> AIUsage {
         var u = AIUsage(service: id)
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { u.error = "설정에서 API 키를 넣어줘"; return u }
+        guard !k.isEmpty else { u.error = "설정에서 API 키를 넣어 주세요"; return u }
         let auth = ["Authorization": "Bearer \(k)"]
         u.balanceLabel = "잔액"
 
@@ -611,7 +611,7 @@ enum KeyProvider {
 
     static func fetch(custom s: CustomService) async -> AIUsage {
         var u = AIUsage(service: s.serviceID)
-        guard !s.url.isEmpty, !s.valuePath.isEmpty else { u.error = "설정에서 주소와 값 위치를 넣어줘"; return u }
+        guard !s.url.isEmpty, !s.valuePath.isEmpty else { u.error = "설정에서 주소와 값 위치를 넣어 주세요"; return u }
         let (c, j) = await get(s.url, headers: [s.headerName: s.headerValue])
         guard c == 200 else { u.error = errorText(c); return u }
         guard let raw = valueAt(s.valuePath, in: j) else { u.error = "값 위치(\(s.valuePath))를 못 찾음"; return u }
@@ -1307,7 +1307,7 @@ struct NotchAlert: Identifiable, Equatable {
 enum AgentEvents {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/NotchIsland/events"
 
-    struct Event { let tool: String; let event: String; let appPath: String?; let json: [String: Any] }
+    struct Event { let tool: String; let event: String; let appPath: String?; let nested: Bool; let json: [String: Any] }
 
     /// 쌓인 파일을 읽고 지움 (2분 넘은 건 버림)
     static func drain() -> [Event] {
@@ -1323,9 +1323,39 @@ enum AgentEvents {
             guard head.count >= 2 else { continue }
             let json = (try? JSONSerialization.jsonObject(with: data[(nl + 1)...])) as? [String: Any] ?? [:]
             let app = head.count >= 3 && !head[2].isEmpty ? head[2] : nil
-            out.append(Event(tool: head[0], event: head[1], appPath: app, json: json))
+            // nested: 다른 AI 도구가 부려서 돈 것 (예: Codex가 일하다가 claude 명령을 실행) → 사용자가 시킨 작업이 아님
+            out.append(Event(tool: head[0], event: head[1], appPath: app, nested: head.count >= 4 && head[3] == "nested", json: json))
         }
         return out
+    }
+}
+
+/// Codex 기록 파일(~/.codex/sessions/…/rollout-*.jsonl)에서 허락 요청이 어떻게 처리되고 있는지 읽음
+enum CodexReview {
+    /// reviewing: 자동 검토가 돌고 있음 · resolved: 요청 뒤에 명령 결과가 기록됨 (사람 없이 해결)
+    static func state(transcript: String, session: String, offset: UInt64, since: Date) -> (reviewing: Bool, resolved: Bool) {
+        var added = Data()
+        if let h = FileHandle(forReadingAtPath: transcript) {
+            try? h.seek(toOffset: offset)
+            added = (try? h.read(upToCount: 2_000_000)) ?? Data()
+            try? h.close()
+        }
+        if added.range(of: Data("call_output\"".utf8)) != nil { return (true, true) }
+        if added.range(of: Data("\"guardian\"".utf8)) != nil { return (true, false) }
+        // 자동 검토는 같은 폴더에 따로 기록 파일을 쓴다 (첫 줄에 guardian과 부모 작업 번호가 있음)
+        let dir = (transcript as NSString).deletingLastPathComponent
+        let fm = FileManager.default
+        let parent = Data("\"parent_thread_id\":\"\(session)\"".utf8), mark = Data("\"guardian\"".utf8)
+        for n in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where n.hasSuffix(".jsonl") {
+            let path = dir + "/" + n
+            guard path != transcript,
+                  let m = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date,
+                  m > since.addingTimeInterval(-3), let h = FileHandle(forReadingAtPath: path) else { continue }
+            let head = (try? h.read(upToCount: 8192)) ?? Data()
+            try? h.close()
+            if head.range(of: parent) != nil, head.range(of: mark) != nil { return (true, false) }
+        }
+        return (false, false)
     }
 }
 
@@ -1435,13 +1465,14 @@ final class IslandModel: ObservableObject {
         let session = (j["session_id"] ?? j["conversationId"]) as? String
         let folder = (j["cwd"] as? String) ?? (j["workspacePaths"] as? [String])?.first ?? ""
         let project = folder.isEmpty ? "" : URL(fileURLWithPath: folder).lastPathComponent
-        Log.write("agent event \(e.tool) \(e.event) app=\(e.appPath ?? "-") project=\(project)")
+        Log.write("agent event \(e.tool) \(e.event) app=\(e.appPath ?? "-") project=\(project)\(e.nested ? " nested(skip)" : "")")
+        if e.nested { return }
 
         var kind: NotchAlert.Kind
         var detail = project
         switch (e.tool, e.event) {
         case (_, "UserPromptSubmit"):                       // 다시 움직이기 시작함 → 그 작업의 허락 대기 지움
-            if let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session } }
+            if let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session }; heldWaiting[session] = nil }
             return
         case ("antigravity", "Stop"):
             // 완전히 멈췄을 때만 (하위 작업이 이어지거나, 사용자가 직접 멈춘 건 빼고)
@@ -1464,14 +1495,50 @@ final class IslandModel: ObservableObject {
         }
         // 이미 그 앱을 보고 있으면 띄우지 않음
         if let p = e.appPath, NSWorkspace.shared.frontmostApplication?.bundleURL?.path == p { return }
-        if kind == .agentDone, let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session } }
-        post(NotchAlert(kind: kind,
+        if kind == .agentDone, let session { alerts.removeAll { $0.kind == .agentWaiting && $0.session == session }; heldWaiting[session] = nil }
+        let alert = NotchAlert(kind: kind,
                         title: kind == .agentDone ? "\(tool) 작업 끝남" : "\(tool) 허락 기다리는 중",
                         subtitle: detail,
                         service: service,
                         tint: kind == .agentWaiting ? Color(red: 1.0, green: 0.78, blue: 0.3) : .white,
                         appPath: e.appPath, session: session,
-                        duration: kind == .agentDone ? 4.5 : nil))
+                        duration: kind == .agentDone ? 4.5 : nil)
+        if e.tool == "codex", kind == .agentWaiting, let session, let tp = j["transcript_path"] as? String {
+            holdCodexWaiting(alert, transcript: tp, session: session)
+        } else {
+            post(alert)
+        }
+    }
+
+    // Codex의 허락 요청은 사람에게 묻기 전에 Codex의 자동 검토(guardian)가 먼저 받아서 2~10초 안에 대신 판단하는 일이 많다.
+    // 그때도 같은 신호가 오고 신호 안에는 구분할 표시가 없어서(2026-12-18 실제 신호로 확인), Codex 기록 파일을 보고 가린다:
+    //   자동 검토가 돌고 있으면 기다렸다가, 명령 결과가 기록되면(=사람 없이 해결됨) 알리지 않고, 30초쯤 지나도 그대로면 알린다.
+    private var heldWaiting: [String: UUID] = [:]
+    private func holdCodexWaiting(_ alert: NotchAlert, transcript: String, session: String) {
+        let token = UUID()
+        heldWaiting[session] = token
+        let offset = ((try? FileManager.default.attributesOfItem(atPath: transcript))?[.size] as? NSNumber)?.uint64Value ?? 0
+        checkHeldWaiting(alert, transcript: transcript, session: session, offset: offset, since: Date(), token: token, round: 0)
+    }
+    private func checkHeldWaiting(_ alert: NotchAlert, transcript: String, session: String, offset: UInt64, since: Date, token: UUID, round: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (round == 0 ? 1.5 : 2.0)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.heldWaiting[session] == token else { return }      // 그 사이 작업이 다시 움직였거나 끝남
+                let st = CodexReview.state(transcript: transcript, session: session, offset: offset, since: since)
+                if st.resolved {
+                    self.heldWaiting[session] = nil
+                    Log.write("codex permission auto-reviewed (no alert)")
+                    return
+                }
+                if st.reviewing, round < 15 {
+                    self.checkHeldWaiting(alert, transcript: transcript, session: session, offset: offset, since: since, token: token, round: round + 1)
+                    return
+                }
+                self.heldWaiting[session] = nil
+                if let p = alert.appPath, NSWorkspace.shared.frontmostApplication?.bundleURL?.path == p { return }
+                self.post(alert)
+            }
+        }
     }
 
     // 기기 연결 · 충전기
@@ -1514,7 +1581,9 @@ final class IslandModel: ObservableObject {
 
     // AI 한도: 창(5시간·주간 등)마다 0 / 80 / 100 단계를 기억해 두고, 단계가 바뀔 때만 알림
     private var limitLevel: [String: Int] = [:]
-    func checkLimits() {
+    /// seed: 앱을 켤 때 저장돼 있던 값으로 단계만 기억 (알림 없음). 이게 없으면 켠 뒤 처음 받은 값이
+    /// "처음 본 값"이 돼서, 앱이 꺼져 있던 사이에 80%를 넘은 걸 알리지 못한다
+    func checkLimits(seed: Bool = false) {
         let now = Date()
         for (s, u) in usages {
             let wins: [(String, UsageWindow?)] = [("5시간", u.fiveHour), ("주간", u.weekly), ("일일", u.daily),
@@ -1522,10 +1591,12 @@ final class IslandModel: ObservableObject {
             for (label, w) in wins {
                 guard let w else { continue }
                 let pct = effectivePercent(w, now: now)
-                let level = pct >= 100 ? 100 : (pct >= 80 ? 80 : 0)
                 let key = s + "|" + label
+                var level = pct >= 100 ? 100 : (pct >= 80 ? 80 : 0)
+                // 80% 언저리에서 오르내릴 때 같은 경고가 되풀이되지 않게, 50% 아래로 내려가야 80% 단계를 푼다
+                if limitLevel[key] == 80, level == 0, pct >= 50 { level = 80 }
                 defer { limitLevel[key] = level }
-                guard let was = limitLevel[key], was != level else { continue }   // 처음 본 값은 알리지 않음
+                guard !seed, let was = limitLevel[key], was != level else { continue }   // 처음 본 값은 알리지 않음
                 let name = name(of: s)
                 let reset = resetText(w.resetsAt, now: now)
                 if level > was {
@@ -1535,7 +1606,11 @@ final class IslandModel: ObservableObject {
                                     tint: level == 100 ? BatteryRing.red : Color(red: 1.0, green: 0.62, blue: 0.2),
                                     duration: 2.5))
                 } else if was == 100 {
-                    post(NotchAlert(kind: .limit, title: "\(name) 다시 쓸 수 있어", subtitle: "\(label) 한도 초기화",
+                    post(NotchAlert(kind: .limit, title: "\(name) 다시 쓸 수 있어요", subtitle: "\(label) 한도 초기화",
+                                    service: s, tint: BatteryRing.green, duration: 2.5))
+                } else {
+                    // 80%를 넘었다가 100%까지는 안 가고 초기화된 경우
+                    post(NotchAlert(kind: .limit, title: "\(name) \(label) 한도 초기화", subtitle: "80% 넘었던 한도가 풀렸어요",
                                     service: s, tint: BatteryRing.green, duration: 2.5))
                 }
             }
@@ -1599,6 +1674,7 @@ final class IslandModel: ObservableObject {
         let s = (try? Data(contentsOf: Self.secretsURL)).flatMap { try? JSONDecoder().decode(Secrets.self, from: $0) } ?? Secrets()
         apiKeys = s.apiKeys
         customs = s.customs
+        checkLimits(seed: true)
     }
 
     private func save() {
@@ -2088,7 +2164,7 @@ struct IslandView: View {
             if model.editing {
                 EditView(model: model)
             } else if model.widgets.isEmpty {
-                Text("⚙ 위젯 편집에서 보고 싶은 위젯을 켜줘")
+                Text("⚙ 위젯 편집에서 보고 싶은 위젯을 켜 주세요")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
                     .frame(maxWidth: .infinity, minHeight: 60)
             } else {
@@ -2266,7 +2342,7 @@ struct AIUsageWidget: View {
         let rows = model.aiRowList      // 한 줄 3칸 × 최대 3줄
         if rows.isEmpty {
             Button { model.openSettings() } label: {
-                Text("설정에서 볼 AI 서비스를 골라줘").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+                Text("설정에서 볼 AI 서비스를 골라 주세요").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }.buttonStyle(.plain)
         } else {
@@ -2380,7 +2456,7 @@ struct UsageCard: View {
                         .padding(.horizontal, 12).padding(.vertical, 5)
                         .background(serviceColor(service).opacity(0.45), in: Capsule())
                 }.buttonStyle(.plain)
-                Text("허용 창이 뜨면 \"항상 허용\"을 눌러줘")
+                Text("허용 창이 뜨면 \"항상 허용\"을 눌러 주세요")
                     .font(.system(size: 8)).foregroundStyle(.white.opacity(0.45)).lineLimit(2)
                 Spacer(minLength: 0)
             } else if usage?.needsLogin == true {
@@ -2428,7 +2504,7 @@ struct ClaudeLoginBody: View {
         Text(loggingIn ? "브라우저에서 승인 기다리는 중…" : "로그아웃됨")
             .font(.system(size: 10, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
             .padding(.top, 2)
-        Text(loggingIn ? "승인하면 자동으로 바뀌어" : "다시 로그인하면 사용량이 보여")
+        Text(loggingIn ? "승인하면 자동으로 바뀌어요" : "다시 로그인하면 사용량이 보여요")
             .font(.system(size: 9)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
         Spacer(minLength: 0)
         Button(action: loggingIn ? onCancel : onLogin) {
@@ -2569,7 +2645,7 @@ struct AppsWidget: View {
                     .card(10, fill: .white.opacity(0.12), interactive: true)
             }.buttonStyle(.plain).help("앱 추가")
             if model.apps.isEmpty {
-                Text("+를 눌러 자주 쓰는 앱을 추가해줘 · 우클릭하면 제거")
+                Text("+를 눌러 자주 쓰는 앱을 추가해 주세요 · 우클릭하면 제거")
                     .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
             }
             Spacer(minLength: 0)
@@ -2758,7 +2834,7 @@ struct SettingsView: View {
                 ForEach(model.customs) { c in
                     serviceRow(id: c.serviceID, name: c.name.isEmpty ? "직접 추가" : c.name, note: c.url, needsKey: false, custom: c)
                 }
-                Text("한 줄에 3개씩, 최대 9개까지 보여. 위·아래 화살표로 순서를 바꿔.")
+                Text("한 줄에 3개씩, 최대 9개까지 보여요. 위·아래 화살표로 순서를 바꿀 수 있어요.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -2782,14 +2858,14 @@ struct SettingsView: View {
             } header: {
                 Text("직접 추가 (사용량 API가 있는 아무 서비스)")
             } footer: {
-                Text("응답 JSON에서 숫자가 있는 위치를 점(.)으로 이어서 적어. 배열은 숫자로: data.items.0.credits")
+                Text("응답 JSON에서 숫자가 있는 위치를 점(.)으로 이어서 적어 주세요. 배열은 숫자로: data.items.0.credits")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("일반") {
                 Toggle("Liquid Glass", isOn: $model.glassOn)
                 Toggle("로그인 시 자동 실행", isOn: Binding(get: { model.loginEnabled }, set: { model.setLogin($0) }))
-                Text("API 키는 이 맥의 ~/Library/Application Support/NotchIsland/secrets.json 에만 저장돼 (나만 읽기 권한).")
+                Text("API 키는 이 맥의 ~/Library/Application Support/NotchIsland/secrets.json 에만 저장돼요 (나만 읽기 권한).")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -2831,7 +2907,7 @@ struct SettingsView: View {
                     .textFieldStyle(.roundedBorder)
             }
             if id == "Claude" && on && !model.claudeConnected {
-                Button("Claude 연결하기 (키체인 허용 창이 1번 떠)") { model.connectClaude() }
+                Button("Claude 연결하기 (키체인 허용 창이 1번 떠요)") { model.connectClaude() }
             }
         }
         .padding(.vertical, 2)
@@ -3087,7 +3163,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if NSApp.isActive && !otherWindowOpen { NSApp.deactivate() }
             }
         }
-        panel.ignoresMouseEvents = (model.stage == .closed)
+        // 알림 팝업이 떠 있을 때는 팝업 위에 마우스가 있을 때만 마우스를 받는다.
+        // (섬의 창은 팝업보다 훨씬 큰 투명 창이라, 통째로 받으면 그 아래에서 하던 작업의 마우스를 가로챈다)
+        let ignore = model.stage == .closed || (model.stage == .alert && !islandRect(.alert, pad: 4).contains(m))
+        panel.ignoresMouseEvents = ignore
     }
 }
 
