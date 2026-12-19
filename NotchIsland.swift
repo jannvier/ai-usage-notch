@@ -1576,6 +1576,29 @@ enum CodexReview {
     }
 }
 
+/// Antigravity는 일을 나눠 맡긴 하위 작업(브라우저 보기·이미지 만들기 등)이 끝날 때도 본 작업과 똑같은 Stop 신호를 보낸다.
+/// 신호 안에는 구분할 표시가 없어서 대화 기록의 첫 줄을 본다: 사용자가 보낸 말로 시작하면 본 작업, 아니면 하위 작업
+/// (2026-12-19 과거 대화 91개를 Antigravity 저장소의 부모 대화 값과 비교해 모두 일치)
+enum AntigravityTask {
+    static func isSubtask(conversation: String?, transcript: String?) -> Bool {
+        var paths = transcript.map { [$0] } ?? []
+        if let c = conversation, UUID(uuidString: c) != nil {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            paths += ["antigravity", "antigravity-cli"].map { "\(home)/.gemini/\($0)/brain/\(c)/.system_generated/logs/transcript.jsonl" }
+        }
+        for p in paths {
+            guard let h = FileHandle(forReadingAtPath: p) else { continue }
+            let head = (try? h.read(upToCount: 1_000_000)) ?? Data()
+            try? h.close()
+            guard let nl = head.firstIndex(of: 0x0A),
+                  let first = (try? JSONSerialization.jsonObject(with: head[..<nl])) as? [String: Any],
+                  let type = first["type"] as? String else { continue }
+            return type != "USER_INPUT"
+        }
+        return false        // 기록을 못 읽으면 본 작업으로 보고 알림
+    }
+}
+
 /// 블루투스 기기 연결 · 전원(충전기) 변화를 시스템에서 바로 받음 (주기적으로 묻지 않음)
 final class ConnectionWatcher: NSObject {
     var onBluetoothConnect: ((_ name: String, _ isAudio: Bool) -> Void)?
@@ -1695,6 +1718,11 @@ final class IslandModel: ObservableObject {
             // 완전히 멈췄을 때만 (하위 작업이 이어지거나, 사용자가 직접 멈춘 건 빼고)
             if (j["fullyIdle"] as? Bool) == false || (j["continuationActive"] as? Bool) == true
                 || (j["terminationReason"] as? String) == "USER_CANCELED" { return }
+            // 하위 작업이 끝난 것. 본 작업이 결과를 받아 이어가고, 다 끝나면 자기 신호를 따로 보낸다
+            if AntigravityTask.isSubtask(conversation: session, transcript: j["transcriptPath"] as? String) {
+                Log.write("antigravity subtask done (no alert) \(session ?? "-")")
+                return
+            }
             kind = .agentDone
         case (_, "Stop"):
             if (j["stop_hook_active"] as? Bool) == true { return }
