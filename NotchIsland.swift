@@ -72,6 +72,7 @@ let serviceCatalog: [ServiceInfo] = [
     .init(id: "Claude",      name: "Claude",      kind: .local,  note: "Claude Code 로그인으로 5시간·주간 한도, Max 이상은 Fable 한도 (키체인 허용 1번)"),
     .init(id: "ChatGPT",     name: "Codex",       kind: .local,  note: "Codex 사용 기록에서 5시간·주간 한도 · ChatGPT 채팅 한도는 안 보임 (허용 창 없음)"),
     .init(id: "Gemini",      name: "Antigravity", kind: .local,  note: "Antigravity가 켜져 있을 때 5시간·주간 한도 · Gemini 앱 채팅 한도는 안 보임 (허용 창 없음)"),
+    .init(id: "Obsidian",    name: "Obsidian",    kind: .local,  note: "지금 쓰는 보관함의 노트 연결 그림 (보관함 폴더 허용 창이 뜰 수 있음)"),
     .init(id: "DeepSeek",    name: "DeepSeek",    kind: .apiKey, note: "API 잔액 · platform.deepseek.com 에서 API 키 발급"),
     .init(id: "OpenRouter",  name: "OpenRouter",  kind: .apiKey, note: "API 크레딧 · openrouter.ai/settings/keys"),
     .init(id: "Kimi",        name: "Kimi",        kind: .apiKey, note: "Moonshot API 잔액 · platform.moonshot.ai"),
@@ -537,6 +538,202 @@ extension URL {
 }
 
 // MARK: API 키로 조회하는 서비스 (허용 창 없음 — 사용자가 키를 붙여넣음)
+
+/// 노치 카드에 그릴 그래프: 연결 많은 노트(중심)와 그 주변 노트 몇 개
+struct NoteGraph: Equatable, Sendable {
+    struct Node: Equatable, Sendable {
+        var x, y: Double         // 0~1
+        var radius: Double
+        var main: Bool           // 보라색으로 그릴 가장 큰 중심 노트
+    }
+    var nodes: [Node]
+    var edges: [[Int]]
+}
+
+/// Obsidian은 그래프 뷰를 밖으로 내주지 않아서, 보관함의 .md 파일에 적힌 [[링크]]를 읽어 직접 그린다.
+/// 노트 내용은 어디에도 보내거나 기록하지 않음
+enum ObsidianGraph {
+    struct Output: Sendable { var signature: Int?; var graph: NoteGraph?; var error: String? }
+    private static let maxNotes = 5000, maxBytes = 2_000_000
+
+    /// 열려 있는 보관함, 없으면 마지막에 쓴 보관함
+    static func vault() -> URL? {
+        let f = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/obsidian/obsidian.json")
+        guard let d = try? Data(contentsOf: f),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let vaults = (j["vaults"] as? [String: [String: Any]])?.values else { return nil }
+        let best = vaults.max { a, b in
+            let ao = a["open"] as? Bool ?? false, bo = b["open"] as? Bool ?? false
+            return ao != bo ? bo : (num(a["ts"]) ?? 0) < (num(b["ts"]) ?? 0)
+        }
+        return (best?["path"] as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
+    /// 노트가 그대로면(파일 목록·수정 시각이 같으면) graph 없이 같은 signature만 돌려줌
+    static func fetch(known: Int?) -> Output {
+        guard let root = vault() else { return Output(error: "Obsidian 보관함 없음") }
+        let fm = FileManager.default
+        do { _ = try fm.contentsOfDirectory(atPath: root.path) }
+        catch { return Output(error: "보관함을 읽을 수 없음 · 시스템 설정 > 파일 및 폴더에서 허용") }
+
+        // 1) 노트 목록 (숨김 폴더·바로가기(심볼릭 링크)·아직 안 내려받은 iCloud 파일은 건너뜀)
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants])
+        else { return Output(error: "보관함을 읽을 수 없음") }
+        var files: [(rel: String, url: URL)] = []
+        var hasher = Hasher(); hasher.combine(root.path)
+        let prefix = root.resolvingSymlinksInPath().path + "/"
+        for case let u as URL in walk {
+            if u.lastPathComponent == "node_modules" { walk.skipDescendants(); continue }
+            guard u.pathExtension.lowercased() == "md", let v = try? u.resourceValues(forKeys: Set(keys)),
+                  v.isRegularFile == true, (v.fileSize ?? 0) < maxBytes else { continue }
+            var st = stat()
+            guard lstat(u.path, &st) == 0, st.st_flags & 0x4000_0000 == 0 else { continue }   // SF_DATALESS
+            let p = u.resolvingSymlinksInPath().path
+            files.append((p.hasPrefix(prefix) ? String(p.dropFirst(prefix.count)) : p, u))
+            if files.count >= maxNotes { break }
+        }
+        files.sort { $0.rel < $1.rel }
+        for f in files {
+            hasher.combine(f.rel)
+            hasher.combine((try? f.url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate)
+        }
+        let sig = hasher.finalize()
+        if sig == known { return Output(signature: sig) }
+
+        // 2) [[링크]] 읽기
+        func stem(_ s: String) -> String {
+            var n = (s.split(separator: "/").last.map(String.init) ?? s).precomposedStringWithCanonicalMapping.lowercased()
+            if n.hasSuffix(".md") { n.removeLast(3) }
+            return n.trimmingCharacters(in: .whitespaces)
+        }
+        var byName: [String: [Int]] = [:]
+        for (i, f) in files.enumerated() { byName[stem(f.rel), default: []].append(i) }
+        // 이름이 같은 노트가 여러 개면: 링크에 적힌 폴더까지 맞는 것 → 같은 폴더의 것 → 경로가 가장 짧은 것
+        func resolve(_ target: String, from i: Int) -> Int? {
+            guard let c = byName[stem(target)] else { return nil }
+            if c.count == 1 { return c[0] }
+            func dir(_ s: String) -> String { (s as NSString).deletingLastPathComponent.precomposedStringWithCanonicalMapping.lowercased() }
+            let want = dir(target)
+            if !want.isEmpty, let j = c.first(where: { dir(files[$0].rel) == want || dir(files[$0].rel).hasSuffix("/" + want) }) { return j }
+            if let j = c.first(where: { dir(files[$0].rel) == dir(files[i].rel) }) { return j }
+            return c.min { files[$0].rel.count < files[$1].rel.count }
+        }
+        var adj = [Set<Int>](repeating: [], count: files.count)
+        for (i, f) in files.enumerated() {
+            guard let d = try? Data(contentsOf: f.url) else { continue }
+            for target in links(in: d) {
+                guard let j = resolve(target, from: i), j != i else { continue }
+                adj[i].insert(j); adj[j].insert(i)
+            }
+        }
+        // 노트 대부분을 모아 둔 목차 노트는 뺌 (넣으면 전부 한 덩어리로 뭉쳐 보임)
+        if files.count >= 50 {
+            for i in adj.indices where adj[i].count * 2 > files.count {
+                for j in adj[i] { adj[j].remove(i) }
+                adj[i] = []
+            }
+        }
+
+        // 3) 그릴 노트 고르기: 중심 24개 + 큰 중심 14개의 주변 노트 2~9개씩
+        let rank = adj.indices.filter { !adj[$0].isEmpty }.sorted { (adj[$1].count, $0) < (adj[$0].count, $1) }
+        let hubs = Array(rank.prefix(24))
+        guard hubs.count > 1 else { return Output(signature: sig, error: "서로 연결된 노트가 아직 없음") }
+        var pick = hubs, seen = Set(hubs)
+        for h in hubs.prefix(14) {
+            let near = adj[h].filter { !seen.contains($0) }
+                .sorted { (stem(files[$0].rel), $0) < (stem(files[$1].rel), $1) }
+                .prefix(max(2, min(9, adj[h].count / 9)))
+            pick += near; seen.formUnion(near)
+        }
+        var edges: [[Int]] = []
+        for a in pick.indices { for b in pick.indices where b > a && adj[pick[a]].contains(pick[b]) { edges.append([a, b]) } }
+
+        // 4) 자리 잡기
+        let pos = layout(names: pick.map { files[$0].rel }, edges: edges, vault: root.path)
+        let xs = pos.map { $0[0] }, ys = pos.map { $0[1] }
+        let x0 = xs.min()!, y0 = ys.min()!, w = max(xs.max()! - x0, 0.01), h = max(ys.max()! - y0, 0.01)
+        let nodes = pick.indices.map { i in
+            NoteGraph.Node(x: (pos[i][0] - x0) / w, y: (pos[i][1] - y0) / h,
+                           radius: i < hubs.count ? (1.8 + Double(adj[pick[i]].count).squareRoot() * 0.42) * 0.3 : 0.77,
+                           main: i < 8)
+        }
+        return Output(signature: sig, graph: NoteGraph(nodes: nodes, edges: edges))
+    }
+
+    /// "[[노트#제목|보일 이름]]"에서 노트 이름만
+    private static func links(in d: Data) -> [String] {
+        let open = Data("[[".utf8), close = Data("]]".utf8)
+        var out: [String] = [], at = d.startIndex
+        while let a = d.range(of: open, in: at..<d.endIndex) {
+            let limit = min(a.upperBound + 400, d.endIndex)
+            guard let b = d.range(of: close, in: a.upperBound..<limit) else { at = a.upperBound; continue }
+            if let s = String(data: d[a.upperBound..<b.lowerBound], encoding: .utf8),
+               let name = s.split(whereSeparator: { "|#\\".contains($0) }).first { out.append(String(name)) }
+            at = b.upperBound
+        }
+        return out
+    }
+
+    // 점 위치를 저장해 두고 다시 씀: 노트가 하나 늘었다고 그림 전체가 뒤섞이지 않게
+    private struct Saved: Codable { var vault: String; var pos: [String: [Double]] }
+    static let savedURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/NotchIsland/obsidian-graph.json")
+
+    private static func layout(names: [String], edges: [[Int]], vault: String) -> [[Double]] {
+        let W = 196.0, H = 86.0, k = 19.0
+        var old: [String: [Double]] = [:]
+        if let d = try? Data(contentsOf: savedURL), let s = try? JSONDecoder().decode(Saved.self, from: d), s.vault == vault {
+            old = s.pos.filter { $0.value.count == 2 }
+        }
+        var seed: UInt64 = 7       // 늘 같은 순서의 난수 → 같은 노트면 같은 그림
+        func rnd() -> Double { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Double(seed >> 33) / Double(1 << 31) }
+        let kept = names.filter { old[$0] != nil }.count
+        let fresh = kept * 10 < names.count * 7        // 저장된 자리가 70%가 안 되면 처음부터
+        var p = names.map { n -> [Double] in (fresh ? nil : old[n]) ?? [rnd() * W, rnd() * H] }
+        if !fresh {      // 새 노트는 이어진 노트 옆에서 시작
+            for i in names.indices where old[names[i]] == nil {
+                if let e = edges.first(where: { $0.contains(i) && old[names[$0[0] == i ? $0[1] : $0[0]]] != nil }) {
+                    let q = p[e[0] == i ? e[1] : e[0]]
+                    p[i] = [q[0] + rnd() * 16 - 8, q[1] + rnd() * 16 - 8]
+                }
+            }
+        }
+        // 새 점은 기존 그림의 테두리 안에만 둠 (하나만 멀리 튀면 나머지 그림이 눌려 보임)
+        let keptPos = names.compactMap { old[$0] }
+        let lo = [0, 1].map { a in keptPos.map { $0[a] }.min() ?? 0 }, hi = [0, 1].map { a in keptPos.map { $0[a] }.max() ?? 0 }
+        let steps = fresh ? 500 : 60
+        if fresh || kept < names.count {
+            for it in 0..<steps {
+                var d = [[Double]](repeating: [0, 0], count: p.count)
+                let t = (fresh ? 14.0 : 1.5) * (1 - Double(it) / Double(steps)) + (fresh ? 0.2 : 0)
+                for i in p.indices { for j in 0..<i {
+                    let dx = p[i][0] - p[j][0], dy = p[i][1] - p[j][1], r = (dx * dx + dy * dy).squareRoot() + 0.01
+                    let f = k * k / r / r
+                    d[i][0] += dx * f; d[i][1] += dy * f; d[j][0] -= dx * f; d[j][1] -= dy * f
+                } }
+                for e in edges {
+                    let a = e[0], b = e[1], dx = p[a][0] - p[b][0], dy = p[a][1] - p[b][1]
+                    let f = (dx * dx + dy * dy).squareRoot() / k * 0.55
+                    d[a][0] -= dx * f; d[a][1] -= dy * f; d[b][0] += dx * f; d[b][1] += dy * f
+                }
+                for i in p.indices where fresh || old[names[i]] == nil {      // 있던 점은 그 자리에
+                    let l = (d[i][0] * d[i][0] + d[i][1] * d[i][1]).squareRoot() + 0.01, m = min(l, t)
+                    p[i][0] += d[i][0] / l * m; p[i][1] += d[i][1] / l * m
+                    if !fresh { for a in 0...1 { p[i][a] = min(max(p[i][a], lo[a]), hi[a]) } }
+                }
+            }
+            let saved = Saved(vault: vault, pos: Dictionary(zip(names, p), uniquingKeysWith: { a, _ in a }))
+            try? FileManager.default.createDirectory(at: savedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(saved) {
+                try? data.write(to: savedURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: savedURL.path)
+            }
+        }
+        return p
+    }
+}
 
 enum KeyProvider {
     static func get(_ url: String, headers: [String: String]) async -> (Int, Any?) {
@@ -1848,6 +2045,7 @@ final class IslandModel: ObservableObject {
         guard widgets.contains(.aiUsage), visibleServices.contains(service), !inFlight.contains(service) else { return }
         let now = Date()
         if let t = lastAttempt[service], now.timeIntervalSince(t) < minInterval { return }
+        if service == "Obsidian" { refreshGraph(now); return }     // 사용량이 아니라 노트 그래프
         // Claude는 사용자가 "연결하기"를 누르기 전엔 키체인을 건드리지 않음 (허용 창 방지)
         if service == "Claude" && !claudeConnected {
             var u = AIUsage(service: "Claude"); u.needsConnect = true
@@ -1879,6 +2077,27 @@ final class IslandModel: ObservableObject {
             merge(new)
             inFlight.remove(service)
             refreshing = !inFlight.isEmpty
+        }
+    }
+
+    // Obsidian 그래프 — 노치가 닫혀 있을 때는 처음 한 번만 읽고, 그 뒤로는 펼칠 때 바뀐 게 있으면 다시 그림
+    @Published var noteGraph: NoteGraph?
+    @Published var noteGraphError: String?
+    private var noteGraphSignature: Int?
+    private var graphInFlight = false      // 사용량의 "불러오는 중…" 표시와 섞이지 않게 따로 셈
+    private func refreshGraph(_ now: Date) {
+        guard !graphInFlight, noteGraph == nil || stage != .closed else { return }
+        graphInFlight = true; lastAttempt["Obsidian"] = now
+        let known = noteGraph == nil ? nil : noteGraphSignature
+        Task {
+            let r = await Task.detached(priority: .utility) { ObsidianGraph.fetch(known: known) }.value
+            graphInFlight = false
+            if let g = r.graph, g != noteGraph {
+                noteGraph = g
+                Log.write("obsidian graph nodes=\(g.nodes.count) links=\(g.edges.count)")
+            }
+            if let s = r.signature { noteGraphSignature = s }
+            if r.error != noteGraphError { noteGraphError = r.error }
         }
     }
 
@@ -1987,6 +2206,7 @@ final class IslandModel: ObservableObject {
         "Claude":      (["com.anthropic.claudefordesktop"], "https://claude.ai"),
         "ChatGPT":     (["com.openai.codex", "com.openai.chat"], "https://chatgpt.com/codex"),
         "Gemini":      (["com.google.antigravity", "com.google.antigravity-ide"], "https://antigravity.google"),
+        "Obsidian":    (["md.obsidian"], "https://obsidian.md"),
         "DeepSeek":    ([], "https://platform.deepseek.com/usage"),
         "OpenRouter":  ([], "https://openrouter.ai/activity"),
         "Kimi":        ([], "https://platform.moonshot.ai/console"),
@@ -2110,6 +2330,7 @@ func serviceColor(_ s: String) -> Color {
     case "Claude":      return Color(red: 0.85, green: 0.47, blue: 0.34)
     case "ChatGPT":     return Color(red: 0.30, green: 0.78, blue: 0.62)
     case "Gemini":      return Color(red: 0.36, green: 0.55, blue: 1.0)
+    case "Obsidian":    return Color(red: 0.655, green: 0.545, blue: 0.98)
     case "DeepSeek":    return Color(red: 0.30, green: 0.42, blue: 0.95)
     case "OpenRouter":  return Color(red: 0.45, green: 0.45, blue: 0.55)
     case "Kimi":        return Color(red: 0.20, green: 0.20, blue: 0.25)
@@ -2278,7 +2499,7 @@ struct MinimalView: View {
         HStack(spacing: 12) {
             switch model.widgets.first {
             case .aiUsage:
-                ForEach(model.visibleServices.prefix(3), id: \.self) { s in
+                ForEach(model.visibleServices.filter { $0 != "Obsidian" }.prefix(3), id: \.self) { s in   // 그래프는 % 숫자가 없음
                     MiniGauge(service: s, name: model.name(of: s), usage: model.usages[s], now: model.now)
                 }
             case .clock:
@@ -2378,21 +2599,29 @@ struct AIUsageWidget: View {
                 ForEach(rows, id: \.self) { row in
                     HStack(spacing: 8) {
                         ForEach(row, id: \.self) { s in
-                            UsageCard(service: s, name: model.name(of: s), usage: model.usages[s], now: model.now,
-                                      onConnect: { model.connectClaude() },
-                                      loggingIn: s == "Claude" && model.claudeLoggingIn,
-                                      onLogin: { model.loginClaude() }, onCancelLogin: { model.cancelClaudeLogin() },
-                                      clickable: IslandModel.serviceLaunch[s] != nil && !model.editing
-                                                 && model.usages[s]?.needsConnect != true
-                                                 && model.usages[s]?.needsLogin != true)
-                                .contentShape(Rectangle())
-                                .onTapGesture {      // "연결하기"·"로그인" 버튼은 버튼이 먼저 받음
-                                    guard !model.editing, model.usages[s]?.needsConnect != true,
-                                          model.usages[s]?.needsLogin != true else { return }
-                                    model.openService(s)
-                                }
-                                .help(IslandModel.serviceLaunch[s] == nil ? "" : "눌러서 \(model.name(of: s)) 열기")
-                                .debugFrame("card \(s)")
+                            if s == "Obsidian" {
+                                GraphCard(graph: model.noteGraph, error: model.noteGraphError, clickable: !model.editing)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { if !model.editing { model.openService(s) } }
+                                    .help("눌러서 Obsidian 열기")
+                                    .debugFrame("card \(s)")
+                            } else {
+                                UsageCard(service: s, name: model.name(of: s), usage: model.usages[s], now: model.now,
+                                          onConnect: { model.connectClaude() },
+                                          loggingIn: s == "Claude" && model.claudeLoggingIn,
+                                          onLogin: { model.loginClaude() }, onCancelLogin: { model.cancelClaudeLogin() },
+                                          clickable: IslandModel.serviceLaunch[s] != nil && !model.editing
+                                                     && model.usages[s]?.needsConnect != true
+                                                     && model.usages[s]?.needsLogin != true)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {      // "연결하기"·"로그인" 버튼은 버튼이 먼저 받음
+                                        guard !model.editing, model.usages[s]?.needsConnect != true,
+                                              model.usages[s]?.needsLogin != true else { return }
+                                        model.openService(s)
+                                    }
+                                    .help(IslandModel.serviceLaunch[s] == nil ? "" : "눌러서 \(model.name(of: s)) 열기")
+                                    .debugFrame("card \(s)")
+                            }
                         }
                         // 마지막 줄이 3칸보다 적으면 빈 자리로 폭 맞추기
                         ForEach(0..<(3 - row.count), id: \.self) { _ in Color.clear.frame(maxWidth: .infinity) }
@@ -2518,6 +2747,50 @@ struct UsageCard: View {
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .modifier(HoverCard(color: serviceColor(service), enabled: clickable))
+    }
+}
+
+// Obsidian 카드: 로고·이름과 노트 그래프
+struct GraphCard: View {
+    let graph: NoteGraph?
+    let error: String?
+    let clickable: Bool
+    @State private var spread = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                ServiceLogo(service: "Obsidian", size: 15)
+                Text("Obsidian").font(.system(size: 12, weight: .bold)).lineLimit(1)
+            }
+            if let graph {
+                Canvas { c, size in
+                    // 점이 가장자리에서 잘리지 않게 3pt 안쪽에 그림
+                    func at(_ n: NoteGraph.Node) -> CGPoint {
+                        CGPoint(x: 3 + n.x * (size.width - 6), y: 3 + n.y * (size.height - 6))
+                    }
+                    var lines = Path()
+                    for e in graph.edges { lines.move(to: at(graph.nodes[e[0]])); lines.addLine(to: at(graph.nodes[e[1]])) }
+                    c.stroke(lines, with: .color(.white.opacity(0.2)), lineWidth: 0.7)
+                    for n in graph.nodes {
+                        let p = at(n), r = n.radius
+                        c.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
+                               with: .color(n.main ? serviceColor("Obsidian") : Color(red: 0.79, green: 0.79, blue: 0.82)))
+                    }
+                }
+                .scaleEffect(spread || reduceMotion ? 1 : 0.8)      // 펼칠 때 한 번만 살짝 퍼짐
+                .onAppear { withAnimation(.spring(response: 0.6, dampingFraction: 0.8)) { spread = true } }
+                .accessibilityLabel("노트 연결 그래프")
+            } else {
+                Spacer(minLength: 0)
+                Text(error ?? "불러오는 중…").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(3)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .modifier(HoverCard(color: serviceColor("Obsidian"), enabled: clickable))
     }
 }
 

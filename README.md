@@ -27,8 +27,11 @@ Claude · Codex · Antigravity의 5시간/주간 한도와 초기화 시간을 �
 | Claude | 요금제, 5시간·주간 한도 | Claude Code 로그인 정보 | 키체인 1번 ("항상 허용") |
 | Codex | 요금제, 5시간·주간 한도 | Codex 사용 기록 (`~/.codex/sessions`) | 없음 |
 | Antigravity | 요금제, 5시간·주간 한도 | 실행 중인 Antigravity 앱 | 없음 |
+| Obsidian (기본 꺼짐) | 노트 연결 그래프 | 지금 쓰는 보관함의 `.md` 파일 속 `[[링크]]` | 보관함이 데스크탑·문서 폴더에 있으면 1번 |
 | DeepSeek · OpenRouter · Kimi · SiliconFlow | API 잔액 | 직접 넣은 API 키 | 없음 |
 | 직접 추가 | 아무 숫자 | 사용량 API 주소 + JSON 경로 | 없음 |
+
+> Obsidian 카드는 사용량을 보여주는 카드가 아니에요. 노트 연결 그림이 보이고, 누르면 Obsidian이 열리는 바로가기예요. 그 밖의 기능은 없어요.
 
 > Claude와 Antigravity 사용량은 공개 API가 아니라 각 도구가 내부적으로 쓰는 통로로 가져와요. 업데이트로 갑자기 안 될 수 있어요.
 
@@ -71,6 +74,7 @@ cd ai-usage-notch
 - 모든 데이터는 **내 맥 안에서만** 읽어요. 이 앱은 따로 서버로 아무것도 보내지 않아요.
   - Claude 사용량: Claude Code 로그인 정보로 `api.anthropic.com`에 직접 물어봐요.
   - Antigravity 사용량: 내 맥에서 실행 중인 Antigravity(`127.0.0.1`)에 물어봐요.
+  - Obsidian: 카드를 켰을 때만 보관함의 노트를 읽어요. 내용은 보내거나 저장하지 않고, 그림을 유지하려고 그래프에 나온 노트의 경로와 점 위치만 `~/Library/Application Support/NotchIsland/obsidian-graph.json`에 저장해요.
   - API 키 서비스: 넣은 키로 해당 서비스 주소에 직접 물어봐요.
   - YouTube Music: 내 맥의 Chrome에 열린 탭에서만 읽어요. 곡 제목은 로그에도 남기지 않아요.
 - API 키는 `~/Library/Application Support/NotchIsland/secrets.json`에 저장돼요 (본인만 읽기 권한).

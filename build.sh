@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 
 APP="NotchIsland"
-VERSION="0.5.3"
+VERSION="0.5.4"
 BUNDLE="build/$APP.app"
 
 rm -rf "$BUNDLE"
@@ -34,6 +34,8 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>NSAppleEventsUsageDescription</key><string>Chrome에서 재생 중인 YouTube Music 곡 정보를 보여주고 재생 버튼을 누르기 위해 필요해요.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>켜 둔 Obsidian 카드에 노트 연결 그림을 그리려고 보관함의 노트 파일을 읽어요.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>켜 둔 Obsidian 카드에 노트 연결 그림을 그리려고 보관함의 노트 파일을 읽어요.</string>
   <key>NSBluetoothAlwaysUsageDescription</key><string>근처 아이폰·아이패드·헤드폰의 배터리 남은 양을 노치에 보여주기 위해 필요해요.</string>
 </dict>
 </plist>
