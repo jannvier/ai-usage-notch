@@ -7,7 +7,7 @@
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="icon.png">
 <meta property="og:image" content="https://jannvier-ai-usage-notch.pages.dev/icon.png">
-<meta name="description" content="맥북 노치에 마우스를 올리면 Claude, Codex, Antigravity 사용량이 펼쳐지는 무료 오픈소스 맥 앱">
+<meta name="description" content="맥북 노치에 마우스를 올리면 Claude, Codex, Antigravity 사용량과 배터리 잔량, 음악, 알림이 펼쳐지는 무료 오픈소스 맥 앱">
 <style>
   :root { color-scheme: dark; --bg:#0b0b0d; --fg:#f2f2f4; --dim:#9a9aa3; --line:#232328; --accent:#d97757; }
   * { box-sizing: border-box; }
@@ -15,24 +15,101 @@
          font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", sans-serif; }
   main { max-width: 760px; margin: 0 auto; padding: 0 24px 80px; }
 
-  /* 노치 데모 */
-  .stage { position: relative; height: 260px; display:flex; justify-content:center; }
-  .island { position:absolute; top:0; background:#000; border-radius: 0 0 14px 14px;
-            width:190px; height:34px; transition: all .45s cubic-bezier(.3,1.4,.5,1); overflow:hidden;
-            box-shadow: 0 0 0 1px #1a1a1f; cursor:pointer; }
-  .island:hover { width:430px; height:84px; border-radius:0 0 24px 24px; }
-  .island.open { width:640px; max-width:calc(100vw - 32px); height:220px; border-radius:0 0 32px 32px; }
-  .row { position:absolute; top:44px; left:18px; right:18px; display:flex; gap:14px; opacity:0; transition:opacity .25s; }
-  .island:hover .row.mini, .island.open .row.full { opacity:1; }
-  .island.open .row.mini { opacity:0; }
-  .g { display:flex; align-items:center; gap:6px; font-size:12px; }
-  .ring { width:18px; height:18px; border-radius:50%;
-          background: conic-gradient(var(--c) calc(var(--p)*1%), #2a2a30 0); -webkit-mask: radial-gradient(circle, transparent 5px, #000 6px); }
-  .card { flex:1; background:#ffffff12; border-radius:14px; padding:10px; font-size:11px; color:var(--dim); }
-  .card b { color:var(--fg); font-size:12px; display:block; margin-bottom:6px; }
-  .bar { height:4px; border-radius:2px; background:#ffffff1f; margin:3px 0 8px; overflow:hidden; }
-  .bar i { display:block; height:100%; border-radius:2px; }
-  .hint { position:absolute; top:150px; color:var(--dim); font-size:13px; }
+  /* 노치 데모: 크기와 문구는 NotchIsland.swift의 값(pt)을 그대로 px로 옮김 */
+  html, body { overflow-x: clip; }
+  .stage { position:relative; height:236px; margin:0 -24px; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; gap:12px; padding:0 16px 20px; }
+  .hint, .note { margin:0; color:var(--dim); font-size:14px; text-align:center; }
+  .note { font-size:13px; }
+  .tries { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; }
+  .tries button { font:inherit; font-size:14px; min-height:40px; padding:0 14px; border-radius:12px; border:1px solid #34343b; background:#17171b; color:var(--fg); cursor:pointer; }
+  .tries button:hover { background:#222228; }
+  button:focus-visible, a:focus-visible, .isl:focus-visible { outline:2px solid #7fb0ff; outline-offset:2px; }
+
+  .isl { --w:rgba(255,255,255,.6); --green:#7bf7a1; --amber:#ffd466; --red:#ff6b61;
+         position:absolute; z-index:5; top:0; left:50%; translate:-50% 0; color:#fff; line-height:1.25; cursor:pointer;
+         width:185px; height:32px; -webkit-user-select:none; user-select:none; text-align:left; }
+  .isl::before { content:""; position:absolute; inset:0 -6px -6px; }              /* 마우스를 알아채는 여유 (앱과 같음) */
+  .isl[data-s=full]::before { inset:0 -24px -24px; }
+  .isl[data-s=min], .isl[data-s=alert] { width:425px; height:76px; }
+  .isl[data-s=full] { width:680px; height:auto; cursor:default; }
+  .isl .bg { position:absolute; inset:0; transform-origin:50% 0; border-radius:8px 8px 30px 30px;
+             background:rgba(62,62,64,.9); -webkit-backdrop-filter:blur(22px) saturate(1.3); backdrop-filter:blur(22px) saturate(1.3); box-shadow:inset 0 0 0 1px rgba(255,255,255,.07); }
+  .isl.flat .bg { background:#000; }
+  .isl[data-s=closed] .bg { background:#000; border-radius:0 0 10px 10px; -webkit-backdrop-filter:none; backdrop-filter:none; box-shadow:0 0 0 1px #2c2c33; }
+  .isl[data-s=min] .bg, .isl[data-s=alert] .bg { border-radius:8px 8px 22px 22px; }
+  .notch { position:absolute; top:0; left:50%; translate:-50% 0; width:185px; height:32px; background:#000; border-radius:0 0 10px 10px; }
+  .pane { display:none; position:relative; }
+  .isl[data-s=min] .p-min, .isl[data-s=alert] .p-alert { display:flex; align-items:center; gap:12px; height:76px; padding:32px 16px 0; }
+  .isl[data-s=full] .p-full { display:flex; flex-direction:column; gap:10px; padding:44px 16px 14px; }
+  .isl svg { display:block; flex:none; }
+  .isl button { font:inherit; color:inherit; border:0; background:none; padding:0; cursor:pointer; }
+
+  .mg { display:flex; align-items:center; gap:5px; font-size:9px; }
+  .mg b { display:block; font-size:11px; font-weight:600; color:#fff; }
+  .more { margin-left:auto; font-size:9px; color:rgba(255,255,255,.4); }
+  .p-alert .t { font-size:11px; font-weight:600; } .p-alert .u { font-size:9.5px; color:var(--w); }
+  .p-alert .i { width:30px; display:grid; place-items:center; }
+
+  .box { background:rgba(255,255,255,.08); border-radius:14px; box-shadow:inset 0 0 0 .5px rgba(0,0,0,.45); }
+  .hov { transition:transform .25s cubic-bezier(.3,1.4,.5,1); }
+  @media (hover:hover) { .hov:hover { transform:scale(1.025); background:rgba(255,255,255,.15); box-shadow:inset 0 0 0 1.2px color-mix(in srgb, var(--c) 70%, transparent); } }
+  .ai { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+  .use { height:170px; padding:10px; display:flex; flex-direction:column; gap:6px; }
+  .use .nm { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:700; }
+  .use .pl { margin-left:auto; font-size:9px; font-weight:600; padding:2px 6px; border-radius:9px; background:color-mix(in srgb, var(--c) 30%, transparent); }
+  .lim { display:grid; grid-template-columns:1fr auto; row-gap:2px; font-size:9px; color:var(--w); align-items:center; }
+  .lim b { font-size:10px; font-weight:600; color:#fff; font-variant-numeric:tabular-nums; }
+  .lim .tr { grid-column:1/-1; height:4px; border-radius:2px; background:rgba(255,255,255,.12); overflow:hidden; }
+  .lim .tr i { display:block; height:100%; border-radius:2px; }
+  .lim small { grid-column:1/-1; font-size:8px; color:rgba(255,255,255,.45); }
+  .use .ago { margin-top:auto; font-size:9px; color:rgba(255,255,255,.4); }
+  .bat { height:76px; padding:0 8px; display:flex; align-items:center; }
+  .bat > span { flex:1; display:grid; place-items:center; }
+  .mus { height:76px; padding:0 12px; display:flex; align-items:center; gap:12px; }
+  .art { width:52px; height:52px; border-radius:11px; background:rgba(255,255,255,.12); display:grid; place-items:center; flex:none; color:var(--w); }
+  .mus .mid { flex:1; min-width:0; display:flex; flex-direction:column; gap:5px; }
+  .mus .ti { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:700; }
+  .mus .ar { font-size:11px; color:var(--w); }
+  .pg { height:4px; border-radius:2px; background:rgba(255,255,255,.15); overflow:hidden; }
+  .pg i { display:block; height:100%; border-radius:2px; background:#fff; transform-origin:0 50%; }
+  .ctl { display:flex; gap:4px; } .ctl button { width:34px; height:34px; display:grid; place-items:center; }
+  .eq { display:flex; align-items:center; gap:2px; height:14px; }
+  .eq i { width:3px; height:14px; border-radius:2px; background:#ff5c8a; transform:scaleY(.28); }
+  .playing .eq i { animation:eq .9s ease-in-out infinite alternate; }
+  .eq i:nth-child(2) { animation-delay:-.35s; } .eq i:nth-child(3) { animation-delay:-.6s; } .eq i:nth-child(4) { animation-delay:-.15s; }
+  @keyframes eq { to { transform:scaleY(1); } }
+  .clk { height:56px; padding:0 12px; display:flex; align-items:center; gap:12px; }
+  .clk b { font:600 32px/1 ui-rounded, "SF Pro Rounded", -apple-system, "Apple SD Gothic Neo", sans-serif; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .clk span { font-size:12px; color:var(--w); padding-top:10px; }
+  .bar2 { display:flex; align-items:center; gap:8px; height:34px; }
+  .pill { display:flex; align-items:center; gap:5px; height:30px; white-space:nowrap; }
+  .isl .pill { padding:0 11px; border-radius:15px; background:rgba(255,255,255,.1); font-size:11px; font-weight:500; }
+  .isl .off { width:30px; height:30px; border-radius:50%; display:grid; place-items:center; background:rgba(255,69,58,.28); }
+  .edit { display:none; } .editing .edit { display:block; } .editing .wid, .editing .ref { display:none; }
+  .edit label { display:flex; align-items:center; height:40px; padding:0 12px; font-size:12px; font-weight:500; cursor:pointer; }
+  .edit label:last-child { border-top:1px solid rgba(255,255,255,.15); }
+  .edit input { appearance:none; -webkit-appearance:none; margin:0 0 0 auto; width:32px; height:18px; border-radius:9px; background:rgba(255,255,255,.2); cursor:pointer; }
+  .edit input::before { content:""; display:block; width:14px; height:14px; margin:2px; border-radius:50%; background:#fff; transition:transform .2s; }
+  .edit input:checked { background:#0a84ff; } .edit input:checked::before { transform:translateX(14px); }
+  .edit input:focus-visible { outline:2px solid #7fb0ff; outline-offset:2px; }
+  [hidden] { display:none !important; }
+
+  @media (max-width:727px) {      /* 휴대폰: 폭에 맞추고 AI 카드는 한 줄에 하나씩 */
+    .stage { height:290px; }
+    .isl[data-s=min], .isl[data-s=alert] { width:min(425px, calc(100% - 16px)); }
+    .isl[data-s=full] { width:calc(100% - 16px); }
+    .isl[data-s=full] .p-full { padding-inline:10px; }
+    .ai { grid-template-columns:minmax(0,1fr); }
+    .use { height:auto; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px 12px; }
+    .use .nm, .use .ago { grid-column:1/-1; }
+    .more, .auto { display:none !important; } .bar2 .off { margin-left:auto; }
+  }
+  @media (prefers-reduced-motion:reduce) { .isl *, .isl { animation:none !important; transition:none !important; } }
+
+  dl { display:grid; grid-template-columns:170px minmax(0,1fr); margin:0; }
+  dt, dd { margin:0; padding:16px 0; border-top:1px solid var(--line); }
+  dt { font-size:17px; } dd { color:var(--dim); }
+  @media (max-width:600px) { dl { display:block; } dt { padding-bottom:4px; } dd { border:0; padding-top:0; } }
 
   h1 { font-size: 34px; line-height:1.25; margin: 8px 0 12px; letter-spacing:-0.02em; }
   .lead { color:var(--dim); margin:0 0 28px; }
@@ -55,29 +132,53 @@
 <body>
 <main>
   <div class="stage">
-    <div class="island" id="island" title="마우스를 올려보고 클릭해봐">
-      <div class="row mini">
-        <span class="g"><span class="ring" style="--p:29;--c:#4ade80"></span>Claude 29%</span>
-        <span class="g"><span class="ring" style="--p:4;--c:#4ade80"></span>Codex 4%</span>
-        <span class="g"><span class="ring" style="--p:62;--c:#fb923c"></span>Antigravity 62%</span>
-      </div>
-      <div class="row full">
-        <div class="card"><b>Claude · Pro</b>5시간 29%<div class="bar"><i style="width:29%;background:#4ade80"></i></div>주간 24%<div class="bar"><i style="width:24%;background:#4ade80"></i></div></div>
-        <div class="card"><b>Codex · Plus</b>5시간 4%<div class="bar"><i style="width:4%;background:#4ade80"></i></div>주간 51%<div class="bar"><i style="width:51%;background:#fb923c"></i></div></div>
-        <div class="card"><b>Antigravity · Pro</b>5시간 62%<div class="bar"><i style="width:62%;background:#fb923c"></i></div>주간 86%<div class="bar"><i style="width:86%;background:#f87171"></i></div></div>
+    <div class="isl" id="isl" data-s="closed" role="group" aria-label="노치 아일랜드 데모" tabindex="0">
+      <div class="bg" id="bg"></div><div class="notch"></div>
+      <div class="pane p-min" id="pmin"></div>
+      <div class="pane p-alert" id="palert"></div>
+      <div class="pane p-full" id="pfull">
+        <div class="edit box" id="edit"></div>
+        <div class="ai wid" data-w="ai" id="ai"></div>
+        <div class="bat box hov wid" data-w="bat" id="bat" style="--c:#0a84ff"></div>
+        <div class="mus box hov wid playing" data-w="mus" id="mus" style="--c:#ff4040">
+          <div class="art"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17.5V5.2l11-2.4v12.4M9 8.6l11-2.4"/><circle cx="6" cy="17.5" r="3" fill="currentColor"/><circle cx="17" cy="15.2" r="3" fill="currentColor"/></svg></div>
+          <div class="mid"><div class="ti">재생 중인 곡 제목<span class="eq"><i></i><i></i><i></i><i></i></span></div><div class="ar">가수 이름</div><div class="pg"><i id="pg"></i></div></div>
+          <div class="ctl"><button id="prev" aria-label="이전 곡" style="transform:scaleX(-1)"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2 6.2v11.6a.8.8 0 0 0 1.2.7l9-5.8v5.1a.8.8 0 0 0 1.2.7l9-5.8a.85.85 0 0 0 0-1.4l-9-5.8a.8.8 0 0 0-1.2.7v5.1l-9-5.8a.8.8 0 0 0-1.2.7z"/></svg></button><button id="pp" aria-label="일시정지"></button><button id="next" aria-label="다음 곡"><svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2 6.2v11.6a.8.8 0 0 0 1.2.7l9-5.8v5.1a.8.8 0 0 0 1.2.7l9-5.8a.85.85 0 0 0 0-1.4l-9-5.8a.8.8 0 0 0-1.2.7v5.1l-9-5.8a.8.8 0 0 0-1.2.7z"/></svg></button></div>
+        </div>
+        <div class="clk box wid" data-w="clk"><b id="hm"></b><span id="ymd"></span></div>
+        <div class="bar2">
+          <button class="pill" id="ed"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="2.6"/><circle cx="9" cy="17" r="2.6"/></svg><span>위젯 편집</span></button>
+          <button class="pill ref" id="re"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9M20.5 2.8v4.6h-4.6"/></svg><span>새로고침</span></button>
+          <button class="pill auto" id="au" aria-pressed="true" style="margin-left:auto"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#7bf7a1"/><path d="M7 12.5l3.4 3.4L17 8.8" fill="none" stroke="#333" stroke-width="2.6" stroke-linecap="round"/></svg><span>로그인 시 자동 실행</span></button>
+          <button class="off" id="of" aria-label="데모 닫기"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8M7 5.8a8 8 0 1 0 10 0"/></svg></button>
+        </div>
       </div>
     </div>
-    <div class="hint">↑ 노치에 마우스를 올리고, 클릭해봐</div>
+    <p class="hint" id="hint">노치에 마우스를 올리고 눌러 보세요. 아래 버튼은 노치 알림을 띄워요.</p>
+    <div class="tries" id="tries">
+      <button data-a="plug">충전기 꽂기</button><button data-a="pods">에어팟 연결</button><button data-a="done">AI 작업 끝남</button><button data-a="wait">AI 허락 대기</button><button data-a="limit">한도 80%</button>
+    </div>
+    <p class="note">데모의 사용량과 배터리 숫자는 예시예요.</p>
   </div>
 
   <img src="icon.png" alt="Notch Island 앱 아이콘" width="112" height="112" style="display:block;margin:0 0 8px -10px">
   <h1>맥북 노치에서<br>AI 사용량을 한눈에</h1>
-  <p class="lead">Claude · Codex · Antigravity의 5시간/주간 한도, 요금제, 초기화 시간을 실시간으로 보여주는 무료 오픈소스 맥 앱이에요.</p>
+  <p class="lead">Claude · Codex · Antigravity의 5시간/주간 한도, 요금제, 초기화 시간을 실시간으로 보여주는 무료 오픈소스 맥 앱이에요. 맥과 아이폰, 에어팟의 배터리 잔량, 재생 중인 음악, 작업이 끝났다는 알림도 노치에서 봐요.</p>
   <div class="cta">
     <a class="btn main" href="https://github.com/jannvier/ai-usage-notch/releases/latest/download/NotchIsland.zip">다운로드 (.zip)</a>
     <a class="btn sub" href="https://github.com/jannvier/ai-usage-notch">GitHub에서 코드 보기</a>
   </div>
   <p class="req">macOS 26 이상 · 애플 실리콘(M1 이상) · MIT 라이선스</p>
+
+  <h2>노치에서 볼 수 있는 것</h2>
+  <dl>
+    <dt>AI 사용량</dt><dd>마우스를 올리면 5시간 사용량이, 누르면 주간 한도와 초기화 시간까지 나와요. 카드를 누르면 그 AI의 앱이 열려요.</dd>
+    <dt>배터리 잔량</dt><dd>맥, 에어팟과 블루투스 헤드폰, 로지텍 Bolt 동글로 연결한 마우스와 키보드, 이 맥과 짝지어진 근처 아이폰과 아이패드의 잔량을 고리로 보여줘요. 충전 중이면 초록색, 20% 이하면 빨간색이에요. 기기 순서는 바꿀 수 있고, 누르면 블루투스 설정이 열려요.</dd>
+    <dt>노치 알림</dt><dd>충전기를 꽂거나 에어팟을 연결할 때, AI 한도가 80%나 100%에 닿거나 초기화될 때 노치가 소리 없이 잠깐 커져요. Claude Code, Codex, Antigravity가 작업을 끝냈거나 허락을 기다릴 때도 알려주고, 누르면 그 앱으로 가요. 이 AI 작업 알림은 각 도구에 훅을 등록해야 떠요.</dd>
+    <dt>YouTube Music</dt><dd>Chrome에서 재생 중인 곡과 앨범 사진을 보고, 이전 곡, 재생, 다음 곡 버튼을 눌러요.</dd>
+    <dt>시계와 앱 바로가기</dt><dd>시간과 날짜를 크게 보여주고, 자주 쓰는 앱을 노치에 올려 둘 수 있어요.</dd>
+    <dt>내 마음대로 배치</dt><dd>위젯마다 켜고 끄거나 순서를 바꿀 수 있어요. 리퀴드 글래스 배경도 끌 수 있어요.</dd>
+  </dl>
 
   <h2>설치</h2>
   <ol>
@@ -87,6 +188,7 @@
       <pre><code>xattr -dr com.apple.quarantine /Applications/NotchIsland.app</code></pre></li>
     <li>노치에 마우스를 올리고 클릭 → <b>⚙ 위젯 편집 → AI 서비스 관리</b>에서 볼 서비스를 골라요.</li>
     <li>YouTube Music 위젯: Chrome 제어 허용 창이 뜨면 <b>허용</b>, 그리고 Chrome 메뉴 <b>보기 → 개발자 → Apple Events의 JavaScript 허용</b>을 켜요.</li>
+    <li>배터리 위젯: 처음 한 번 블루투스 사용 허용 창이 뜨면 <b>허용</b>을 눌러요.</li>
   </ol>
 
   <h2>지원하는 서비스</h2>
@@ -98,6 +200,7 @@
     <tr><td>Obsidian</td><td>노트 연결 그림. 누르면 Obsidian이 열리는 바로가기이고, 다른 기능은 없어요 (기본은 꺼짐)</td><td>폴더 접근 최대 1번</td></tr>
     <tr><td>DeepSeek · OpenRouter · Kimi · SiliconFlow</td><td>API 잔액 (API 키 입력)</td><td>없음</td></tr>
     <tr><td>YouTube Music</td><td>재생 중인 곡, 앨범 사진, 이전·재생·다음 버튼 (Chrome)</td><td>Chrome 제어 1번</td></tr>
+    <tr><td>배터리</td><td>맥, 블루투스 기기, 근처 아이폰과 아이패드의 잔량</td><td>블루투스 1번</td></tr>
     <tr><td>직접 추가</td><td>사용량 API가 있는 아무 서비스</td><td>없음</td></tr>
   </table>
 
@@ -110,10 +213,144 @@
   </footer>
 </main>
 <script>
-  // 데모: 클릭하면 풀 화면, 노치 밖으로 나가면 닫힘
-  const el = document.getElementById('island');
-  el.addEventListener('click', () => el.classList.add('open'));
-  el.addEventListener('mouseleave', () => el.classList.remove('open'));
+{
+  // 실제 앱(NotchIsland.swift)의 화면을 흉내 낸 데모. 숫자는 예시
+  const $ = id => document.getElementById(id), isl = $('isl'), bg = $('bg');
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const logo = {
+    Claude: w => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="#d97857" aria-hidden="true"><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></svg>`,
+    Codex: w => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></svg>`,
+    Antigravity: w => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="#5c8cff" aria-hidden="true"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"/></svg>`
+  };
+  const H = 3600e3, now = Date.now();
+  const ai = [
+    { n: 'Claude', c: '#d97857', plan: 'Max', ago: '방금 기록', lim: [['5시간', 29, 3.2], ['주간', 24, 74], ['Fable 주간', 51, 74]] },
+    { n: 'Codex', c: '#4dc79e', plan: 'Plus', ago: '12분 전 기록', lim: [['5시간', 4, 4.6], ['주간', 51, 98]] },
+    { n: 'Antigravity', c: '#5c8cff', plan: 'Pro', ago: '방금 기록', lim: [['5시간', 62, 1.7], ['주간', 86, 51]] }
+  ];
+  const level = p => p < 50 ? 'var(--green)' : p < 80 ? 'var(--amber)' : 'var(--red)';
+  const reset = h => {
+    if (h < 24) return `${Math.floor(h)}시간 ${Math.round(h % 1 * 60)}분 후`;
+    const d = new Date(now + h * H), z = n => String(n).padStart(2, '0');
+    return `${d.getMonth() + 1}/${d.getDate()}(${'일월화수목금토'[d.getDay()]}) ${z(d.getHours())}:${z(d.getMinutes())}`;
+  };
+  const ring = (size, w, p, color, track) => {
+    const r = (size - w) / 2, len = 2 * Math.PI * r;
+    return `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${track}" stroke-width="${w}"/><circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-dasharray="${len * p / 100} ${len}" transform="rotate(-90 ${size / 2} ${size / 2})"/>`;
+  };
+  const drawAI = () => $('ai').innerHTML = ai.map(s => `<div class="use box hov" style="--c:${s.c}" title="앱에서는 누르면 ${s.n}가 열려요"><div class="nm">${logo[s.n](15)}${s.n}<span class="pl">${s.plan}</span></div>${s.lim.map(([l, p, h]) => `<div class="lim">${l}<b>${p}%</b><span class="tr"><i style="width:${p}%;background:${level(p)}"></i></span><small>초기화 ${reset(h)}</small></div>`).join('')}<div class="ago">${s.ago}</div></div>`).join('');
+  const drawMin = () => $('pmin').innerHTML = ai.map(s => `<span class="mg" style="color:${s.c}"><svg width="21" height="21" viewBox="0 0 21 21" aria-hidden="true">${ring(21, 3, s.lim[0][1], level(s.lim[0][1]), 'rgba(255,255,255,.15)')}</svg><span>${s.n}<b>${s.lim[0][1]}%</b></span></span>`).join('') + '<span class="more">클릭해서 펼치기</span>';
+
+  // 배터리: 일반 흰색, 20% 이하 빨강, 충전 중 초록과 번개
+  const shape = {
+    mac: '<rect x="5" y="5.5" width="14" height="9.5" rx="1.4"/><path d="M2.5 18h19"/>',
+    phone: '<rect x="7.2" y="2.8" width="9.6" height="18.4" rx="2.4"/><path d="M10.8 5.3h2.4"/>',
+    pods: '<path d="M9.5 19.5V9.2A3.3 3.3 0 1 0 6.600 12.480V19.500zM14.500 19.500V9.200A3.300 3.300 0 1 1 17.400 12.480V19.500z"/>',
+    mouse: '<rect x="6.800" y="2.800" width="10.400" height="18.400" rx="5.200"/><path d="M12 6.300v3.200"/>'
+  };
+  const dev = {
+    mac: { n: 'MacBook', p: 82, plug: false }, phone: { n: 'iPhone', p: 64 }, pods: { n: 'AirPods', p: 90, off: true }, mouse: { n: '마우스', p: 18 }
+  };
+  const batt = (k, z) => {
+    const d = dev[k], c = d.plug ? '#4dd963' : d.p <= 20 ? '#ff453b' : '#fff', i = z * .5, o = (z - i) / 2;
+    return `<svg width="${z}" height="${z}" viewBox="0 0 ${z} ${z}" overflow="visible" role="img" aria-label="${d.n} ${d.p}%${d.plug ? ' 충전 중' : ''}"><title>${d.n} ${d.p}%${d.plug ? ' (충전 중)' : ''}</title>${ring(z, z * .1, d.p, c, 'rgba(255,255,255,.14)')}<svg x="${o}" y="${o}" width="${i}" height="${i}" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${shape[k]}</svg>${d.plug ? `<circle cx="${z / 2}" cy="${z * .05}" r="${z * .15}" fill="#000"/><path transform="translate(${z * .385} ${-z * .065}) scale(${z * .0096})" d="M13.5 2L4.5 13.6h6L9.6 22l9.4-12h-6.2z" fill="#4dd963"/>` : ''}</svg>`;
+  };
+  const drawBat = () => $('bat').innerHTML = Object.keys(dev).filter(k => !dev[k].off).map(k => `<span>${batt(k, 42)}</span>`).join('');
+
+  // 단계: closed → min(마우스 올림) → full(클릭), 알림은 alert
+  let queue = null, timer = 0;
+  const go = to => {
+    const from = isl.dataset.s;
+    if (from === to) return;
+    const a = isl.getBoundingClientRect();
+    isl.dataset.s = to;
+    if (to !== 'full') isl.classList.remove('editing');
+    if (calm) return;
+    const b = isl.getBoundingClientRect();
+    bg.animate([{ transform: `scale(${a.width / b.width}, ${a.height / b.height})` }, { transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.25,1.25,.4,1)' });
+    const p = { min: $('pmin'), alert: $('palert'), full: $('pfull') }[to];
+    if (p) p.animate([{ opacity: 0, transform: 'scale(.95)' }, { opacity: 1, transform: 'none' }], { duration: 260, easing: 'ease-out' });
+  };
+  const rest = () => go(queue ? 'alert' : 'closed');
+  isl.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse' && isl.dataset.s === 'closed') go('min'); });
+  isl.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && isl.dataset.s === 'min') rest(); });
+  // 편집 화면으로 바뀌어 짧아져도, 이번에 펼쳐진 동안 가장 컸던 영역 안에 마우스가 있으면 닫지 않음 (앱과 같음)
+  let tall = 0;
+  const grow = new ResizeObserver(() => { tall = isl.dataset.s === 'full' ? Math.max(tall, isl.offsetHeight) : 0; });
+  grow.observe(isl);
+  document.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'mouse' || isl.dataset.s !== 'full') return;
+    const r = isl.getBoundingClientRect();
+    if (e.clientX < r.left - 24 || e.clientX > r.right + 24 || e.clientY > r.top + Math.max(tall, r.height) + 24) rest();
+  });
+  document.documentElement.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && isl.dataset.s === 'full') rest(); });
+  isl.addEventListener('click', e => {
+    if (isl.dataset.s === 'alert') { queue = null; clearTimeout(timer); go('closed'); }      // 앱에서는 그 작업의 앱으로 감
+    else if (isl.dataset.s !== 'full' && !e.target.closest('button')) go('full');
+  });
+  isl.addEventListener('keydown', e => {
+    if (e.target === isl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); isl.dataset.s === 'alert' ? isl.click() : go('full'); }
+    if (e.key === 'Escape') { go('closed'); isl.focus(); }
+  });
+  document.addEventListener('pointerdown', e => { if (isl.dataset.s === 'full' && !isl.contains(e.target)) rest(); });
+
+  // 알림: 작업 끝남 4.5초, 연결·충전·한도 2.5초, 허락 대기는 누를 때까지
+  const show = (icon, title, sub, sec, tint = '#fff') => {
+    $('palert').innerHTML = `<span class="i">${icon}</span><span><span class="t" style="color:${tint}">${title}</span><br><span class="u">${sub}</span></span>`;
+    queue = title; clearTimeout(timer); go('alert');
+    if (sec) timer = setTimeout(() => { queue = null; if (isl.dataset.s === 'alert') go('closed'); }, sec * 1000);
+  };
+  const alerts = {
+    plug: b => {
+      const m = dev.mac; m.plug = !m.plug; drawBat(); b.textContent = m.plug ? '충전기 빼기' : '충전기 꽂기';
+      if (m.plug) show(batt('mac', 26), '충전 중', `${m.n} ${m.p}%`, 2.5);
+    },
+    pods: b => {
+      const d = dev.pods; d.off = !d.off; drawBat(); b.textContent = d.off ? '에어팟 연결' : '에어팟 연결 끊기';
+      if (!d.off) show(batt('pods', 26), d.n, `연결됨 ${d.p}%`, 2.5);
+    },
+    done: () => show(logo.Claude(20), 'my-project 작업 끝남', 'Claude Code', 4.5),
+    wait: () => show(logo.Codex(20), 'my-project 허락 기다리는 중', 'Codex, Bash', 0, '#ffc74d'),
+    limit: () => show(logo.Antigravity(20), 'Antigravity 주간 한도 80%', `초기화 ${reset(51)}`, 2.5, '#ff9e33')
+  };
+  $('tries').addEventListener('click', e => { const b = e.target.closest('button'); if (b) alerts[b.dataset.a](b); });
+
+  // 음악
+  let playing = true, pos = .36;
+  const drawPlay = () => {
+    $('pp').innerHTML = `<svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${playing ? 'M6 4h4.2v16H6zM13.8 4H18v16h-4.2z' : 'M7 4.5v15a1 1 0 0 0 1.5.86l12.6-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z'}"/></svg>`;
+    $('pp').setAttribute('aria-label', playing ? '일시정지' : '재생');
+    $('mus').classList.toggle('playing', playing); $('pg').style.transform = `scaleX(${pos})`;
+  };
+  $('pp').onclick = () => { playing = !playing; drawPlay(); };
+  $('prev').onclick = $('next').onclick = () => { pos = 0; playing = true; drawPlay(); };
+
+  // 시계와 아래 버튼
+  const tick = () => {
+    const d = new Date();
+    $('hm').textContent = d.toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+    $('ymd').textContent = d.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+    if (playing) { pos = (pos + 1 / 210) % 1; $('pg').style.transform = `scaleX(${pos})`; }
+  };
+  $('ed').onclick = () => { $('ed').lastElementChild.textContent = isl.classList.toggle('editing') ? '완료' : '위젯 편집'; };
+  new MutationObserver(() => { if (!isl.classList.contains('editing')) $('ed').lastElementChild.textContent = '위젯 편집'; }).observe(isl, { attributeFilter: ['class'] });
+  $('re').onclick = () => {
+    const t = $('re').lastElementChild; t.textContent = '불러오는 중…';
+    setTimeout(() => { t.textContent = '새로고침'; ai[1].ago = '방금 기록'; drawAI(); }, 800);
+  };
+  $('au').onclick = () => { const on = $('au').getAttribute('aria-pressed') !== 'true'; $('au').setAttribute('aria-pressed', on); $('au').firstElementChild.style.opacity = on ? 1 : .3; };
+  $('of').onclick = e => { e.stopPropagation(); go('closed'); };
+  $('edit').innerHTML = [['ai', 'AI 사용량'], ['bat', '배터리'], ['mus', 'YouTube Music'], ['clk', '시계'], ['glass', 'Liquid Glass']]
+    .map(([k, t]) => `<label>${t}<input type="checkbox" id="w-${k}" data-k="${k}" checked></label>`).join('');
+  $('edit').addEventListener('change', e => {
+    const { k } = e.target.dataset, on = e.target.checked;
+    if (k === 'glass') isl.classList.toggle('flat', !on);
+    else document.querySelector(`[data-w=${k}]`).hidden = !on;
+  });
+
+  if (!matchMedia('(hover: hover)').matches) $('hint').textContent = '맨 위 노치를 눌러 보세요. 아래 버튼은 노치 알림을 띄워요.';
+  drawAI(); drawMin(); drawBat(); drawPlay(); tick(); setInterval(tick, 1000);
+}
 </script>
 </body>
 </html>
