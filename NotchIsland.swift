@@ -1334,6 +1334,8 @@ enum MusicBridge {
 
     enum TabResult { case ok(String), noJS(String), noTab, denied }
 
+    // Chrome에 묻는 호출은 NISafe…(SafeBridge.m)로만 함. 직접 부르면 Chrome이 꺼지는 순간 앱까지 같이 꺼짐
+
     /// 화면이 있는 Chrome들에서 첫 번째 YouTube Music 탭을 찾아 body를 실행 (탭 번호는 1부터)
     static func withMusicTab(_ body: (SBApplication, AnyObject, AnyObject, Int, EventErrors) -> TabResult) -> TabResult {
         var denied = false
@@ -1343,12 +1345,12 @@ enum MusicBridge {
             let errs = EventErrors()
             app.delegate = errs
             app.timeout = 300                                      // 1/60초 단위 → 5초
-            let wins = (app.value(forKey: "windows") as? SBElementArray)?.compactMap { $0 as AnyObject } ?? []
+            let wins = NISafeList(app, "windows").map { $0 as AnyObject }
             if errs.code == -1743 { denied = true; continue }      // 자동화 허용 거부
             for w in wins {
-                let tabs = (w.value(forKey: "tabs") as? SBElementArray)?.compactMap { $0 as AnyObject } ?? []
+                let tabs = NISafeList(w, "tabs").map { $0 as AnyObject }
                 for (i, t) in tabs.enumerated() {
-                    let url = t.value(forKey: "URL") as? String ?? ""
+                    let url = NISafeGet(t, "URL") as? String ?? ""
                     if url.hasPrefix("https://music.youtube.com") { return body(app, w, t, i + 1, errs) }
                 }
             }
@@ -1360,9 +1362,9 @@ enum MusicBridge {
     static func runJS(_ js: String) -> TabResult {
         withMusicTab { _, _, tab, _, errs in
             errs.code = 0
-            let r = tab.perform(NSSelectorFromString("executeJavascript:"), with: js)?.takeUnretainedValue() as? String
+            let r = NISafeCall(tab, "executeJavascript:", js) as? String
             if let r, errs.code == 0 { return .ok(r) }
-            return .noJS(tab.value(forKey: "title") as? String ?? "")   // Chrome의 "Apple Events의 JavaScript 허용"이 꺼짐
+            return .noJS(NISafeGet(tab, "title") as? String ?? "")   // Chrome의 "Apple Events의 JavaScript 허용"이 꺼짐
         }
     }
 
@@ -1415,8 +1417,8 @@ enum MusicBridge {
     static func focus() {
         queue.async {
             let r: TabResult = chromeRunning ? withMusicTab { app, win, _, index, _ in
-                win.setValue(index, forKey: "activeTabIndex")
-                win.setValue(1, forKey: "index")
+                NISafeSet(win, "activeTabIndex", index)
+                NISafeSet(win, "index", 1)
                 app.activate()
                 return .ok("OK")
             } : .noTab

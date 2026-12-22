@@ -13,7 +13,8 @@ rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 
 # 1) 애플 실리콘(arm64)용으로 컴파일 (리퀴드 글래스 때문에 macOS 26 이상)
-swiftc -parse-as-library -O -target arm64-apple-macos26.0 NotchIsland.swift -o "$BUNDLE/Contents/MacOS/$APP"
+clang -c -O2 -fobjc-arc -fobjc-arc-exceptions -target arm64-apple-macos26.0 SafeBridge.m -o build/SafeBridge.o
+swiftc -parse-as-library -O -target arm64-apple-macos26.0 -import-objc-header SafeBridge.h NotchIsland.swift build/SafeBridge.o -o "$BUNDLE/Contents/MacOS/$APP"
 
 # 2) 앱 정보 파일 (LSUIElement = 독 아이콘 없이 백그라운드 앱)
 cat > "$BUNDLE/Contents/Info.plist" <<EOF
