@@ -2321,7 +2321,7 @@ func levelColor(_ p: Double) -> Color { p < 50 ? .green : (p < 80 ? .orange : .r
         case "ChatGPT":
             if let i = NSImage(contentsOfFile: "/Applications/ChatGPT.app/Contents/Resources/chatgptTemplate@2x.png") { r = (i, true) }
         case "Gemini":
-            if let i = Bundle(path: "/Applications/Gemini.app")?.image(forResource: "AppIcon_Assets/gemini") { r = (i, false) }
+            if let i = antigravity() { r = (i, false) }      // 이 카드의 표시 이름은 Antigravity
         default:
             // 같은 이름의 앱이 설치돼 있으면 그 앱 아이콘 (예: /Applications/DeepSeek.app)
             let path = "/Applications/\(s).app"
@@ -2329,6 +2329,16 @@ func levelColor(_ p: Double) -> Color { p < 50 ? .green : (p < 80 ? .orange : .r
         }
         cache[s] = r
         return r
+    }
+    /// Antigravity IDE 안의 배경 없는 로고, 없으면 설치된 Antigravity 앱 아이콘.
+    /// 로고 SVG는 macOS가 잘못 그려서(일부만 보임) 그 안에 든 PNG를 꺼내 씀
+    private static func antigravity() -> NSImage? {
+        let ide = "/Applications/Antigravity IDE.app", mark = "data:image/png;base64,"
+        if let svg = try? String(contentsOfFile: ide + "/Contents/Resources/app/out/vs/platform/browserOnboarding/static/antigravity.svg", encoding: .utf8),
+           let a = svg.range(of: mark), let b = svg[a.upperBound...].firstIndex(of: "\""),
+           let d = Data(base64Encoded: String(svg[a.upperBound..<b])), let i = NSImage(data: d) { return i }
+        return ["/Applications/Antigravity.app", ide].first { FileManager.default.fileExists(atPath: $0) }
+            .map { NSWorkspace.shared.icon(forFile: $0) }
     }
 }
 
