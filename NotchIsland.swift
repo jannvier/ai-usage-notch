@@ -14,6 +14,7 @@ import ScriptingBridge
 import IOKit.ps
 import IOKit.hid
 import CoreBluetooth
+import WebKit
 import IOBluetooth
 
 // MARK: - 로그
@@ -553,7 +554,7 @@ struct NoteGraph: Equatable, Sendable {
 /// Obsidian은 그래프 뷰를 밖으로 내주지 않아서, 보관함의 .md 파일에 적힌 [[링크]]를 읽어 직접 그린다.
 /// 노트 내용은 어디에도 보내거나 기록하지 않음
 enum ObsidianGraph {
-    struct Output: Sendable { var signature: Int?; var graph: NoteGraph?; var error: String? }
+    struct Output: Sendable { var signature: Int?; var graph: NoteGraph?; var error: String?; var galaxy: NoteGalaxy? }
     private static let maxNotes = 5000, maxBytes = 2_000_000
 
     /// 열려 있는 보관함, 없으면 마지막에 쓴 보관함
@@ -599,6 +600,8 @@ enum ObsidianGraph {
             hasher.combine(f.rel)
             hasher.combine((try? f.url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate)
         }
+        let plugin = GalaxyPlugin.find(in: root)          // 은하 플러그인을 켜고 끄거나 설정을 바꿔도 다시 그림
+        hasher.combine(plugin?.code); hasher.combine(plugin?.state)
         let sig = hasher.finalize()
         if sig == known { return Output(signature: sig) }
 
@@ -628,6 +631,7 @@ enum ObsidianGraph {
                 adj[i].insert(j); adj[j].insert(i)
             }
         }
+        let galaxy = plugin.flatMap { $0.galaxy(paths: files.map(\.rel), adj: adj) }
         // 노트 대부분을 모아 둔 목차 노트는 뺌 (넣으면 전부 한 덩어리로 뭉쳐 보임)
         if files.count >= 50 {
             for i in adj.indices where adj[i].count * 2 > files.count {
@@ -639,7 +643,7 @@ enum ObsidianGraph {
         // 3) 그릴 노트 고르기: 중심 24개 + 큰 중심 14개의 주변 노트 2~9개씩
         let rank = adj.indices.filter { !adj[$0].isEmpty }.sorted { (adj[$1].count, $0) < (adj[$0].count, $1) }
         let hubs = Array(rank.prefix(24))
-        guard hubs.count > 1 else { return Output(signature: sig, error: "서로 연결된 노트가 아직 없음") }
+        guard hubs.count > 1 else { return Output(signature: sig, error: "서로 연결된 노트가 아직 없음", galaxy: galaxy) }
         var pick = hubs, seen = Set(hubs)
         for h in hubs.prefix(14) {
             let near = adj[h].filter { !seen.contains($0) }
@@ -659,7 +663,7 @@ enum ObsidianGraph {
                            radius: i < hubs.count ? (1.8 + Double(adj[pick[i]].count).squareRoot() * 0.42) * 0.3 : 0.77,
                            main: i < 8)
         }
-        return Output(signature: sig, graph: NoteGraph(nodes: nodes, edges: edges))
+        return Output(signature: sig, graph: NoteGraph(nodes: nodes, edges: edges), galaxy: galaxy)
     }
 
     /// "[[노트#제목|보일 이름]]"에서 노트 이름만
@@ -732,6 +736,53 @@ enum ObsidianGraph {
             }
         }
         return p
+    }
+}
+
+/// 카드 안에서 돌릴 은하 (플러그인 코드 + 노트 목록 + 저장된 설정을 합친 스크립트)
+struct NoteGalaxy: Equatable, Sendable { var script: String }
+
+/// 보관함에 "은하 그래프" 플러그인이 켜져 있으면 그 코드를 그대로 카드에서 돌림 → Obsidian과 같은 은하가 보임.
+/// 플러그인 파일은 읽기만 하고 고치지 않음
+struct GalaxyPlugin {
+    static let id = "jannvier-eunha-graph"
+    var code: String
+    var state: String          // data.json (각도·색·밝기 등)
+
+    static func find(in vault: URL) -> GalaxyPlugin? {
+        let conf = vault.appendingPathComponent(".obsidian"), dir = conf.appendingPathComponent("plugins/\(id)")
+        guard let d = try? Data(contentsOf: conf.appendingPathComponent("community-plugins.json")),
+              let on = try? JSONSerialization.jsonObject(with: d) as? [String], on.contains(id),
+              let code = try? String(contentsOf: dir.appendingPathComponent("main.js"), encoding: .utf8),
+              code.contains("function createGalaxy("), code.contains("function collect(") else { return nil }
+        var state = "{}"
+        if let d = try? Data(contentsOf: dir.appendingPathComponent("data.json")),
+           (try? JSONSerialization.jsonObject(with: d)) is [String: Any], let s = String(data: d, encoding: .utf8) { state = s }
+        return GalaxyPlugin(code: code, state: state)
+    }
+
+    /// 플러그인의 collect()가 Obsidian에서 받는 것과 같은 모양으로 노트와 연결을 넘김 → 별 자리와 색도 같아짐
+    func galaxy(paths: [String], adj: [Set<Int>]) -> NoteGalaxy? {
+        let links = adj.indices.map { i in adj[i].filter { $0 > i }.sorted() }
+        guard let p = try? JSONSerialization.data(withJSONObject: paths), let l = try? JSONSerialization.data(withJSONObject: links)
+        else { return nil }
+        return NoteGalaxy(script: """
+        window.onerror=(m,u,l)=>window.webkit.messageHandlers.galaxy.postMessage('fail '+m+' line '+l);
+        (()=>{let last=0;const raf=window.requestAnimationFrame.bind(window);        // 초당 30장까지만 그려서 가볍게
+        window.requestAnimationFrame=f=>raf(function g(t){if(t!==last&&t-last<30)return raf(g);last=t;f(t)})})();
+        var module={exports:{}},require=()=>({Plugin:class{},ItemView:class{},WorkspaceLeaf:class{},Notice:class{},debounce:f=>f});
+        \(code)
+        ;(()=>{const say=m=>window.webkit.messageHandlers.galaxy.postMessage(m);try{
+        const P=\(String(decoding: p, as: UTF8.self)),L=\(String(decoding: l, as: UTF8.self)),R={};
+        P.forEach((a,i)=>{R[a]={};L[i].forEach(j=>R[a][P[j]]=1)});
+        const files=P.map(path=>({path,basename:path.split('/').pop().replace(/\\.md$/i,'')}));
+        const state=\(state);if(matchMedia('(prefers-reduced-motion: reduce)').matches)state.motion='still';
+        const root=document.getElementById('g');
+        createGalaxy(root,{notes:collect({vault:{getMarkdownFiles:()=>files},metadataCache:{resolvedLinks:R}}),state});
+        const no=root.querySelector('.ng-no');if(no&&!no.hidden)throw Error('webgl2');
+        requestAnimationFrame(()=>requestAnimationFrame(()=>say('ready '+files.length)));
+        }catch(e){say('fail '+e)}})();
+        """)
     }
 }
 
@@ -2113,6 +2164,7 @@ final class IslandModel: ObservableObject {
     // Obsidian 그래프 — 노치가 닫혀 있을 때는 처음 한 번만 읽고, 그 뒤로는 펼칠 때 바뀐 게 있으면 다시 그림
     @Published var noteGraph: NoteGraph?
     @Published var noteGraphError: String?
+    @Published var noteGalaxy: NoteGalaxy?       // 은하 플러그인이 켜져 있을 때만
     private var noteGraphSignature: Int?
     private var graphInFlight = false      // 사용량의 "불러오는 중…" 표시와 섞이지 않게 따로 셈
     private func refreshGraph(_ now: Date) {
@@ -2126,7 +2178,10 @@ final class IslandModel: ObservableObject {
                 noteGraph = g
                 Log.write("obsidian graph nodes=\(g.nodes.count) links=\(g.edges.count)")
             }
-            if let s = r.signature { noteGraphSignature = s }
+            if let s = r.signature {
+                if s != known, r.galaxy != noteGalaxy { noteGalaxy = r.galaxy }
+                noteGraphSignature = s
+            }
             if r.error != noteGraphError { noteGraphError = r.error }
         }
     }
@@ -2640,7 +2695,7 @@ struct AIUsageWidget: View {
                     HStack(spacing: 8) {
                         ForEach(row, id: \.self) { s in
                             if s == "Obsidian" {
-                                GraphCard(graph: model.noteGraph, error: model.noteGraphError, clickable: !model.editing)
+                                GraphCard(graph: model.noteGraph, galaxy: model.noteGalaxy, error: model.noteGraphError, clickable: !model.editing)
                                     .contentShape(Rectangle())
                                     .onTapGesture { if !model.editing { model.openService(s) } }
                                     .help("눌러서 Obsidian 열기")
@@ -2793,10 +2848,14 @@ struct UsageCard: View {
 // Obsidian 카드: 로고·이름과 노트 그래프
 struct GraphCard: View {
     let graph: NoteGraph?
+    let galaxy: NoteGalaxy?
     let error: String?
     let clickable: Bool
     @State private var spread = false
+    @State private var galaxyReady = false
+    @State private var galaxyFailed: NoteGalaxy?       // 은하를 못 띄우면 원래 그래프로 돌아감
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var showGalaxy: Bool { galaxy != nil && galaxy != galaxyFailed }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2804,7 +2863,9 @@ struct GraphCard: View {
                 ServiceLogo(service: "Obsidian", size: 15)
                 Text("Obsidian").font(.system(size: 12, weight: .bold)).lineLimit(1)
             }
-            if let graph {
+            if showGalaxy {
+                Spacer(minLength: 0)
+            } else if let graph {
                 Canvas { c, size in
                     // 점이 가장자리에서 잘리지 않게 3pt 안쪽에 그림
                     func at(_ n: NoteGraph.Node) -> CGPoint {
@@ -2830,7 +2891,74 @@ struct GraphCard: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            if let galaxy, showGalaxy {      // 카드 전체를 은하로 채우고 이름은 그 위에
+                GalaxyView(galaxy: galaxy) { ok in
+                    if ok { withAnimation(.easeOut(duration: 0.35)) { galaxyReady = true } } else { galaxyFailed = galaxy }
+                }
+                .opacity(galaxyReady ? 1 : 0)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .allowsHitTesting(false)       // 누르면 카드가 받아서 Obsidian을 엶
+                .accessibilityLabel("노트 은하")
+            }
+        }
         .modifier(HoverCard(color: serviceColor("Obsidian"), enabled: clickable))
+    }
+}
+
+/// 은하를 그리는 웹 화면. 카드가 보일 때만 있고 노치가 닫히면 사라짐. 인터넷 연결은 막아 둠
+struct GalaxyView: NSViewRepresentable {
+    let galaxy: NoteGalaxy
+    let onState: (Bool) -> Void
+
+    private static let page = """
+    <!doctype html><meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+    <style>html,body,#g{margin:0;width:100%;height:100%;overflow:hidden;background:#040406}
+    #g>*{display:none!important}#g>.ng-c{display:block!important;width:100%;height:100%}</style><div id="g"></div>
+    """
+
+    final class PassThroughWebView: WKWebView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    @MainActor final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        var shown: NoteGalaxy?
+        var onState: (Bool) -> Void = { _ in }
+        func load(_ g: NoteGalaxy, in v: WKWebView) {
+            guard g != shown else { return }
+            shown = g
+            let c = v.configuration.userContentController
+            c.removeAllUserScripts()
+            c.addUserScript(WKUserScript(source: g.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            v.loadHTMLString(GalaxyView.page, baseURL: nil)
+        }
+        func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+            let s = m.body as? String ?? ""
+            Log.write("obsidian galaxy \(s.prefix(120))")
+            onState(s.hasPrefix("ready"))
+        }
+        func webViewWebContentProcessDidTerminate(_ v: WKWebView) { Log.write("obsidian galaxy terminated"); onState(false) }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> WKWebView {
+        let conf = WKWebViewConfiguration()
+        conf.websiteDataStore = .nonPersistent()
+        conf.userContentController.add(context.coordinator, name: "galaxy")
+        let v = PassThroughWebView(frame: .zero, configuration: conf)
+        v.navigationDelegate = context.coordinator
+        v.underPageBackgroundColor = .clear
+        return v
+    }
+    func updateNSView(_ v: WKWebView, context: Context) {
+        context.coordinator.onState = onState
+        context.coordinator.load(galaxy, in: v)
+    }
+    static func dismantleNSView(_ v: WKWebView, coordinator: Coordinator) {
+        v.configuration.userContentController.removeScriptMessageHandler(forName: "galaxy")
+        v.stopLoading()
+        v.loadHTMLString("", baseURL: nil)
     }
 }
 
