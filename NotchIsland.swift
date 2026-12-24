@@ -1947,7 +1947,7 @@ final class IslandModel: ObservableObject {
     @Published var apiKeys: [String: String] { didSet { saveSecrets() } }
     @Published var customs: [CustomService] { didSet { saveSecrets() } }
 
-    let notchSize: CGSize
+    @Published var notchSize: CGSize      // 화면이 바뀌면(원격 접속 등) 다시 재서 넣음
     private let d = UserDefaults.standard
 
     struct Secrets: Codable { var apiKeys: [String: String] = [:]; var customs: [CustomService] = [] }
@@ -3460,23 +3460,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var stickyFull: CGSize = .zero     // 이번에 펼쳐진 동안 가장 컸던 풀 화면 크기
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main!
-        screenFrame = screen.frame
-
-        var notch = CGSize(width: 200, height: 32)
-        if screen.safeAreaInsets.top > 0,
-           let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
-            notch = CGSize(width: screen.frame.width - l.width - r.width, height: screen.safeAreaInsets.top)
-        }
+        let place = Self.currentPlace()
+        screenFrame = place?.screen ?? NSRect(x: 0, y: 0, width: 1512, height: 982)   // 화면이 아직 없으면 임시값 (생기면 tick이 고침)
+        let notch = place?.notch ?? CGSize(width: 200, height: 32)
         model = IslandModel(notchSize: notch)
         Log.write("launch notch=\(Int(notch.width))x\(Int(notch.height))")
 
         // 로그인 시 자동 실행은 사용자가 설정에서 직접 켤 때만 (묻지 않고 등록하지 않음)
 
-        let frame = NSRect(x: screenFrame.midX - panelSize.width / 2,
-                           y: screenFrame.maxY - panelSize.height,
-                           width: panelSize.width, height: panelSize.height)
-        panel = IslandPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+        panel = IslandPanel(contentRect: panelFrame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -3556,6 +3548,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // 화면 구성이 바뀌면(점프 데스크탑 같은 원격 접속, 모니터 연결, 해상도 변경) 노치 자리로 다시 옮김
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followScreen() }
+        }
         // 기기 연결 · 충전기
         connections.onBluetoothConnect = { [weak self] name, isAudio in
             MainActor.assumeIsolated { self?.model.bluetoothConnected(name, isAudio: isAudio) }
@@ -3565,6 +3562,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         connections.start()
         model.powerChanged()          // 지금 전원 상태를 기억 (알림은 안 띄움)
+    }
+
+    // 섬을 놓을 화면과 노치 크기. 노치 있는 화면이 먼저, 없으면(원격 가상 화면 등) 주 화면
+    static func currentPlace() -> (screen: NSRect, notch: CGSize)? {
+        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.screens.first else { return nil }
+        var notch = CGSize(width: 200, height: 32)
+        if screen.safeAreaInsets.top > 0,
+           let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
+            notch = CGSize(width: screen.frame.width - l.width - r.width, height: screen.safeAreaInsets.top)
+        }
+        return (screen.frame, notch)
+    }
+
+    var panelFrame: NSRect {
+        NSRect(x: screenFrame.midX - panelSize.width / 2, y: screenFrame.maxY - panelSize.height,
+               width: panelSize.width, height: panelSize.height)
+    }
+
+    // 지금 화면에 맞는 자리인지 보고, 어긋났을 때만 옮김
+    func followScreen() {
+        guard let place = Self.currentPlace() else { return }     // 전환 중 화면이 하나도 없는 순간은 건너뜀
+        screenFrame = place.screen
+        if model.notchSize != place.notch { model.notchSize = place.notch }
+        guard panel.frame != panelFrame else { return }
+        let old = panel.frame
+        panel.setFrame(panelFrame, display: true)
+        panel.orderFrontRegardless()
+        Log.write("screen changed: window \(old) -> \(panel.frame) notch=\(Int(place.notch.width))x\(Int(place.notch.height))")
     }
 
     func openFull() {
@@ -3586,6 +3611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sec = Int(Date().timeIntervalSince1970)
         if sec != lastSecond {                // 화면 시계는 1초에 한 번만 갱신
             lastSecond = sec
+            followScreen()                    // 화면 변경 알림을 놓쳤거나 맥이 창을 멋대로 옮겼을 때를 위한 안전장치
             model.now = Date()
             // 음악: 노치가 열려 있으면 1초마다, 닫혀 있으면 3초마다
             if model.stage != .closed || sec % 3 == 0 { model.refreshMusic() }
