@@ -3031,13 +3031,11 @@ struct GalaxyView: NSViewRepresentable {
     let galaxy: NoteGalaxy
     let onState: (Bool) -> Void
 
-    /// 노치에서는 은하가 뿌옇고 밝아서, 배경은 검게 누르고 중심과 별은 밝게 살려 대비를 키움 (사용자가 고른 시안 C). Obsidian 안의 은하는 그대로.
-    /// SVG 필터(url(#…))는 움직이는 캔버스의 실제 화면에는 안 먹혀서(takeSnapshot에서만 보임) 이 두 함수를 씀
     private static let page = """
     <!doctype html><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <style>html,body,#g{margin:0;width:100%;height:100%;overflow:hidden;background:#040406}
-    #g>*{display:none!important}#g>.ng-c{display:block!important;width:100%;height:100%;filter:brightness(0.758) contrast(2.131)}</style><div id="g"></div>
+    #g>*{display:none!important}#g>.ng-c{display:block!important;width:100%;height:100%}</style><div id="g"></div>
     """
 
     final class PassThroughWebView: WKWebView {
