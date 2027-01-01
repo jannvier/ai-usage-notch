@@ -20,7 +20,7 @@ Claude · Codex · Antigravity의 5시간/주간 한도와 초기화 시간을 �
 - 리퀴드 글래스 디자인 (켜고 끌 수 있어요)
 - 위젯 켜기/끄기, 순서 바꾸기
 - 앱 바로가기: 자주 쓰는 앱을 노치에 추가
-- YouTube Music: Chrome(또는 YouTube Music 앱)에서 재생 중인 곡, 앨범 사진, 이전·재생·다음 버튼
+- YouTube Music: Chrome(또는 YouTube Music 앱)에서 재생 중인 곡, 앨범 사진, 이전·재생·다음 버튼, 재생 바를 누르거나 끌어서 위치 이동
 
 ## 지원하는 AI 서비스
 

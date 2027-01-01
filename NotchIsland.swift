@@ -1372,6 +1372,17 @@ enum MusicBridge {
     """
     static func clickJS(_ sel: String) -> String { "(()=>{const b=document.querySelector('\(sel)');if(b){b.click();return 'ok'}return 'none'})()" }
 
+    /// 하단 재생 바의 해당 위치(0~1)를 누른 것처럼 만듦. <video>의 시간을 직접 바꾸면 곡 위치와 1초쯤 어긋나서 이 방식을 씀
+    static func seekJS(_ fraction: Double) -> String {
+        """
+        (()=>{const b=document.querySelector('ytmusic-player-bar #progress-bar #sliderBar');if(!b)return 'none';\
+        const r=b.getBoundingClientRect();if(!r.width)return 'none';\
+        const o={bubbles:true,cancelable:true,composed:true,view:window,button:0,clientX:r.left+r.width*\(fraction),clientY:r.top+r.height/2};\
+        b.dispatchEvent(new MouseEvent('mousedown',{...o,buttons:1}));\
+        b.dispatchEvent(new MouseEvent('mouseup',o));b.dispatchEvent(new MouseEvent('click',o));return 'ok'})()
+        """
+    }
+
     // Chrome에 직접 말 걸기 (Scripting Bridge). 예전엔 osascript로 "Chrome"에 물었는데,
     // 자동화 도구가 띄운 화면 없는 Chrome(같은 번들 id)이 같이 떠 있으면 macOS가 그쪽으로 보내서
     // 탭을 못 찾는 일이 생겼음. 그래서 Chrome 프로세스를 하나씩 pid로 집어서 물어봄.
@@ -1496,17 +1507,18 @@ enum MusicBridge {
         }
     }
 
-    enum Action { case toggle, next, previous }
+    enum Action: Equatable { case toggle, next, previous, seek(Double) }   // seek: 곡 전체에서의 위치 0~1
     static func send(_ a: Action, then: @escaping () -> Void) {
         guard chromeRunning else { return }
-        let sel: String
+        let js: String
         switch a {
-        case .toggle:   sel = "#play-pause-button"
-        case .next:     sel = "ytmusic-player-bar .next-button"
-        case .previous: sel = "ytmusic-player-bar .previous-button"
+        case .toggle:   js = clickJS("#play-pause-button")
+        case .next:     js = clickJS("ytmusic-player-bar .next-button")
+        case .previous: js = clickJS("ytmusic-player-bar .previous-button")
+        case .seek(let f): js = seekJS(min(max(f, 0), 1))
         }
         queue.async {
-            let r = runJS(clickJS(sel))
+            let r = runJS(js)
             var detail = tag(r)
             if case .ok(let out) = r { detail = out }
             Log.write("music action \(a) -> \(detail)")
@@ -2263,6 +2275,8 @@ final class IslandModel: ObservableObject {
             guard let self else { return }
             if self.musicStatus != status { self.musicStatus = status }
             if let np {
+                // 방금 위치를 옮겼으면, 옮기기 전에 읽은 값이 늦게 와서 바가 되돌아가지 않게 잠깐 무시
+                if Date() < self.seekHold, self.nowPlaying?.title == np.title { return }
                 // 진행 위치만 조금 바뀐 거면 화면 추정값을 그대로 둠 (1초마다 다시 그리지 않게)
                 if let old = self.nowPlaying, old.title == np.title, old.playing == np.playing,
                    abs(old.progress(at: np.readAt) * old.duration - np.position) < 2 { return }
@@ -2271,6 +2285,14 @@ final class IslandModel: ObservableObject {
                 self.nowPlaying = nil
             }
         }
+    }
+    var seekHold = Date.distantPast
+    var seeking = false          // 재생 바를 잡고 있는 중 (섬이 닫히지 않게)
+    func seekMusic(to fraction: Double) {
+        guard var n = nowPlaying, n.duration > 0 else { return }
+        n.position = fraction * n.duration; n.readAt = Date(); nowPlaying = n    // 놓자마자 화면부터 바꿈
+        seekHold = Date().addingTimeInterval(1.2)
+        MusicBridge.send(.seek(fraction)) { }      // 실제 위치는 1초마다 읽는 refreshMusic이 맞춤
     }
     func musicAction(_ a: MusicBridge.Action) {
         if a == .toggle, var n = nowPlaying {    // 누르자마자 화면부터 바꿈
@@ -3140,7 +3162,7 @@ struct MusicWidget: View {
                         Equalizer(playing: n.playing)
                     }
                     Text(n.artist).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
-                    ProgressView(value: n.progress(at: model.now)).tint(.white).controlSize(.small)
+                    SeekBar(model: model, song: n).id(n.title)      // 곡이 바뀌면 잡고 있던 것도 취소
                 }
                 HStack(spacing: 4) {
                     control("backward.fill", 15) { model.musicAction(.previous) }
@@ -3187,6 +3209,41 @@ struct MusicWidget: View {
             Text("Chrome이나 YouTube Music 앱에서 music.youtube.com을 틀면 여기 나와요")
                 .font(.system(size: 10)).foregroundStyle(dim).lineLimit(2)
         }
+    }
+}
+
+/// 누르거나 끌어서 곡 위치를 옮기는 재생 바. 바가 얇아서 누르는 영역만 위아래로 넓힘
+struct SeekBar: View {
+    @ObservedObject var model: IslandModel
+    let song: NowPlaying
+    @GestureState private var dragged: Double?      // 끄는 중인 위치 0~1
+    @State private var hovered = false
+    var body: some View {
+        let enabled = !model.editing && song.duration > 0
+        let value = dragged ?? song.progress(at: model.now)
+        ProgressView(value: value).tint(.white).controlSize(.small)
+            .overlay {
+                GeometryReader { g in
+                    let w = max(g.size.width, 1)
+                    Circle().fill(.white).frame(width: 10, height: 10)
+                        .position(x: min(max(w * value, 5), max(w - 5, 5)), y: g.size.height / 2)
+                        .opacity(enabled && (hovered || dragged != nil) ? 1 : 0)
+                    Color.clear
+                        .frame(width: w, height: 22)
+                        .contentShape(Rectangle())
+                        .onHover { hovered = $0 }
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .updating($dragged) { v, s, _ in s = min(max(v.location.x / w, 0), 1) }
+                            .onChanged { _ in model.seeking = true }
+                            .onEnded { v in
+                                model.seeking = false
+                                model.seekMusic(to: min(max(v.location.x / w, 0), 1))
+                            }, isEnabled: enabled)
+                        .position(x: w / 2, y: g.size.height / 2)
+                }
+            }
+            .help("눌러서 재생 위치 옮기기")
+            .debugFrame("seek")
     }
 }
 
@@ -3649,7 +3706,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let r = NSRect(x: screenFrame.midX - stickyFull.width / 2 - 24,
                            y: screenFrame.maxY - stickyFull.height - 24,
                            width: stickyFull.width + 48, height: stickyFull.height + 24)
-            if NSApp.modalWindow == nil, !r.contains(m) {
+            if NSEvent.pressedMouseButtons & 1 == 0 { model.seeking = false }
+            if NSApp.modalWindow == nil, !model.seeking, !r.contains(m) {
                 model.stage = .closed
                 model.editing = false
                 stickyFull = .zero
