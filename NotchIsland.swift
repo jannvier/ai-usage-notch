@@ -15,6 +15,7 @@ import IOKit.ps
 import IOKit.hid
 import CoreBluetooth
 import WebKit
+import Network
 import IOBluetooth
 
 // MARK: - 로그
@@ -783,6 +784,78 @@ struct GalaxyPlugin {
         requestAnimationFrame(()=>requestAnimationFrame(()=>say('ready '+files.length)));
         }catch(e){say('fail '+e)}})();
         """)
+    }
+}
+
+/// API 키와 직접 추가 서비스를 맥 키체인에 암호화해서 보관 (항목 하나에 모아서 허용 창도 한 번만 뜨게).
+/// /usr/bin/security를 거치면 다른 프로그램도 같은 길로 읽을 수 있어서, 이 앱이 직접 읽고 씀.
+/// 정식 서명이 없는 앱이라 업데이트한 뒤에는 맥이 허용을 다시 물을 수 있음
+enum SecretStore {
+    struct Secrets: Codable, Equatable { var apiKeys: [String: String] = [:]; var customs: [CustomService] = [] }
+    enum Loaded: Equatable { case ok(Secrets), blocked }      // blocked: 허용이 거부됐거나 읽지 못함 → 덮어쓰면 안 됨
+    static var service = "NotchIsland API Keys"
+    static let queue = DispatchQueue(label: "secret.store")     // 저장 순서가 섞이지 않게 한 줄로
+    /// v0.5.8까지 쓰던 파일
+    static var legacyURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/NotchIsland/secrets.json")
+
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "secrets"]
+    }
+
+    static func read() -> Loaded {
+        var q = query
+        q[kSecReturnData as String] = true
+        var out: CFTypeRef?
+        let st = SecItemCopyMatching(q as CFDictionary, &out)
+        if st == errSecItemNotFound { return .ok(Secrets()) }
+        guard st == errSecSuccess, let d = out as? Data, let s = try? JSONDecoder().decode(Secrets.self, from: d) else {
+            Log.write("secrets read failed \(st)"); return .blocked
+        }
+        return .ok(s)
+    }
+
+    @discardableResult static func write(_ s: Secrets) -> Bool {
+        if s == Secrets() {
+            let st = SecItemDelete(query as CFDictionary)
+            return st == errSecSuccess || st == errSecItemNotFound
+        }
+        guard let d = try? JSONEncoder().encode(s) else { return false }
+        var st = SecItemUpdate(query as CFDictionary, [kSecValueData as String: d] as CFDictionary)
+        if st == errSecItemNotFound {
+            var q = query
+            q[kSecValueData as String] = d
+            q[kSecAttrLabel as String] = service
+            st = SecItemAdd(q as CFDictionary, nil)
+        }
+        if st != errSecSuccess { Log.write("secrets write failed \(st)") }
+        return st == errSecSuccess
+    }
+
+    /// 예전 파일을 못 읽거나 못 지워서 암호화 안 된 채 남아 있음 → 설정 화면에서 알림
+    static var legacyLeft: Bool { FileManager.default.fileExists(atPath: legacyURL.path) }
+    static var migratedKey = "secretsMigratedFileDate"
+
+    /// 키체인을 읽음. 예전 파일이 남아 있으면 키체인으로 옮기고, 다시 읽어 같을 때만 파일을 지움
+    static func load() -> Loaded {
+        guard case .ok(var s) = read() else { return .blocked }
+        guard legacyLeft else { return .ok(s) }
+        // URL은 날짜를 기억해 둔 옛 값으로 줄 수 있어서 파일에서 바로 읽음. 못 읽으면 0 → 안 옮긴 것으로 봄
+        let date = ((try? FileManager.default.attributesOfItem(atPath: legacyURL.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        // 이미 옮겼는데 지우지만 못한 파일이면 다시 합치지 않음 (그 뒤에 바꾼 키를 옛 값으로 되돌리지 않게)
+        if date == 0 || UserDefaults.standard.double(forKey: migratedKey) != date {
+            guard let d = try? Data(contentsOf: legacyURL), let old = try? JSONDecoder().decode(Secrets.self, from: d) else {
+                Log.write("secrets legacy file unreadable (kept)"); return .ok(s)
+            }
+            s.apiKeys.merge(old.apiKeys) { _, file in file }
+            for c in old.customs where !s.customs.contains(where: { $0.id == c.id }) { s.customs.append(c) }
+            // 못 옮겼으면 여기서 멈춤. 파일은 그대로 둠
+            guard write(s), read() == .ok(s) else { return .blocked }
+            UserDefaults.standard.set(date, forKey: migratedKey)
+            Log.write("secrets moved to keychain")
+        }
+        do { try FileManager.default.removeItem(at: legacyURL) } catch { Log.write("secrets legacy file not removed") }
+        return .ok(s)
     }
 }
 
@@ -1955,20 +2028,16 @@ final class IslandModel: ObservableObject {
     @Published var usages: [String: AIUsage] { didSet { save() } }
     @Published var enabledServices: [String] { didSet { save() } }     // 노치에 보일 AI 서비스(순서대로)
     @Published var claudeConnected: Bool { didSet { save() } }         // "연결하기"를 눌렀는지
-    // API 키 · 직접 추가 서비스 — 비밀값이라 나만 읽을 수 있는 파일(0600)에 저장
-    @Published var apiKeys: [String: String] { didSet { saveSecrets() } }
-    @Published var customs: [CustomService] { didSet { saveSecrets() } }
+    // API 키 · 직접 추가 서비스 — 비밀값이라 맥 키체인에 저장 (SecretStore)
+    @Published var apiKeys: [String: String] = [:] { didSet { saveSecrets() } }
+    @Published var customs: [CustomService] = [] { didSet { saveSecrets() } }
+    enum SecretsState { case loading, ready, blocked }
+    @Published var secretsState = SecretsState.loading      // ready가 아니면 저장하지 않음 (못 읽은 키를 빈 값으로 덮어쓰지 않게)
+    @Published var secretsSaveFailed = false
+    @Published var legacySecretsLeft = false
 
     @Published var notchSize: CGSize      // 화면이 바뀌면(원격 접속 등) 다시 재서 넣음
     private let d = UserDefaults.standard
-
-    struct Secrets: Codable { var apiKeys: [String: String] = [:]; var customs: [CustomService] = [] }
-    static let secretsURL: URL = {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/NotchIsland")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("secrets.json")
-    }()
 
     init(notchSize: CGSize) {
         self.notchSize = notchSize
@@ -1983,10 +2052,8 @@ final class IslandModel: ObservableObject {
         enabledServices = d.stringArray(forKey: "enabledServices") ?? ["Claude", "ChatGPT", "Gemini"]
         // 예전 버전에서 이미 Claude를 쓰고 있었다면 연결된 것으로 간주
         claudeConnected = d.object(forKey: "claudeConnected") as? Bool ?? (loaded["Claude"]?.hasData ?? false)
-        let s = (try? Data(contentsOf: Self.secretsURL)).flatMap { try? JSONDecoder().decode(Secrets.self, from: $0) } ?? Secrets()
-        apiKeys = s.apiKeys
-        customs = s.customs
         checkLimits(seed: true)
+        loadSecrets()
     }
 
     private func save() {
@@ -1997,10 +2064,33 @@ final class IslandModel: ObservableObject {
         if let data = try? JSONEncoder().encode(usages) { d.set(data, forKey: "usages") }
     }
 
+    /// 허용 창이 떠 있는 동안 앱이 멈추지 않게 뒤에서 읽음
+    func loadSecrets() {
+        if debugStage != nil { return }            // 디버그 실행은 키체인을 건드리지 않음
+        secretsState = .loading
+        SecretStore.queue.async {
+            let r = SecretStore.load(), left = SecretStore.legacyLeft
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.legacySecretsLeft = left
+                guard case .ok(let s) = r else { self.secretsState = .blocked; return }
+                self.apiKeys = s.apiKeys
+                self.customs = s.customs
+                self.secretsState = .ready
+                for id in self.visibleServices where s.apiKeys[id] != nil || s.customs.contains(where: { $0.serviceID == id }) {
+                    self.refresh(id, minInterval: 0)
+                }
+            }
+        }
+    }
+
     private func saveSecrets() {
-        guard let data = try? JSONEncoder().encode(Secrets(apiKeys: apiKeys, customs: customs)) else { return }
-        try? data.write(to: Self.secretsURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.secretsURL.path)
+        guard secretsState == .ready else { return }
+        let s = SecretStore.Secrets(apiKeys: apiKeys.filter { !$0.value.isEmpty }, customs: customs)
+        SecretStore.queue.async {
+            let ok = SecretStore.write(s)
+            DispatchQueue.main.async { [weak self] in self?.secretsSaveFailed = !ok }
+        }
     }
 
     // 서비스 이름 (직접 추가한 건 사용자가 정한 이름)
@@ -2147,6 +2237,14 @@ final class IslandModel: ObservableObject {
         if service == "Claude", let d = debugStage, d.hasPrefix("login") {     // 디버그: 로그인 버튼 화면 확인용
             var u = AIUsage(service: "Claude"); u.error = "로그아웃됨"; u.needsLogin = true
             usages["Claude"] = u; claudeLoggingIn = d.contains("wait"); return
+        }
+        // 키체인을 아직 못 읽었으면 키 없이 묻지 않음 (다 읽으면 loadSecrets가 다시 부름)
+        if serviceCatalog.first(where: { $0.id == service })?.kind == .apiKey, secretsState != .ready {
+            if secretsState == .blocked {
+                var u = AIUsage(service: service); u.error = "키체인 거부됨 · 설정에서 다시 시도"
+                merge(u)
+            }
+            return
         }
         inFlight.insert(service)
         refreshing = true
@@ -2947,12 +3045,28 @@ struct GalaxyView: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var shown: NoteGalaxy?
         var onState: (Bool) -> Void = { _ in }
+        var allowNext = false        // 앱이 직접 띄우는 화면 한 번만 통과
+        private var ruled = false, closed = false
+        /// 모든 주소를 막는 규칙을 붙인 뒤에만 띄움. 규칙을 못 만들면 은하 대신 평소의 연결 그림을 씀
         func load(_ g: NoteGalaxy, in v: WKWebView) {
             guard g != shown else { return }
             shown = g
+            if ruled { show(g, in: v); return }
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "galaxy-offline",
+                encodedContentRuleList: #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#) { [weak self, weak v] list, _ in
+                guard let self, let v, !self.closed else { return }
+                guard let list else { Log.write("obsidian galaxy rules failed"); self.onState(false); return }
+                if !self.ruled { self.ruled = true; v.configuration.userContentController.add(list) }
+                if let now = self.shown { self.show(now, in: v) }
+            }
+        }
+        func close() { closed = true; allowNext = true }
+        private func show(_ g: NoteGalaxy, in v: WKWebView) {
             let c = v.configuration.userContentController
             c.removeAllUserScripts()
             c.addUserScript(WKUserScript(source: g.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            allowNext = true
             v.loadHTMLString(GalaxyView.page, baseURL: nil)
         }
         func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
@@ -2960,13 +3074,30 @@ struct GalaxyView: NSViewRepresentable {
             Log.write("obsidian galaxy \(s.prefix(120))")
             onState(s.hasPrefix("ready"))
         }
+        /// 앱이 띄운 화면 말고는 어디로도 이동하지 못하게 막음 (주소에 노트 이름을 붙여 밖으로 내보내는 길 차단)
+        func webView(_ v: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+            let ok = allowNext && a.targetFrame?.isMainFrame == true && a.request.url?.absoluteString == "about:blank"
+            if ok { allowNext = false }
+            if !ok { Log.write("obsidian galaxy navigation blocked") }
+            decisionHandler(ok ? .allow : .cancel)
+        }
         func webViewWebContentProcessDidTerminate(_ v: WKWebView) { Log.write("obsidian galaxy terminated"); onState(false) }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> WKWebView {
+    /// CSP와 이동 차단만으로는 WebRTC와 사전 연결(preconnect)이 새어 나감(실제로 시험해 확인).
+    /// WebRTC는 여기서, 사전 연결은 Coordinator의 차단 규칙으로 막음
+    static func offlineConfiguration() -> WKWebViewConfiguration {
         let conf = WKWebViewConfiguration()
-        conf.websiteDataStore = .nonPersistent()
+        let store = WKWebsiteDataStore.nonPersistent()
+        // 모든 연결을 아무것도 없는 내 맥의 9번 포트로 보냄 → 어디에도 닿지 못함
+        store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: 9))]
+        conf.websiteDataStore = store
+        NISafeSet(conf.preferences, "peerConnectionEnabled", false)      // 공개된 설정이 없어 이름으로 끔
+        return conf
+    }
+    func makeNSView(context: Context) -> WKWebView {
+        let conf = Self.offlineConfiguration()
         conf.userContentController.add(context.coordinator, name: "galaxy")
         let v = PassThroughWebView(frame: .zero, configuration: conf)
         v.navigationDelegate = context.coordinator
@@ -2980,6 +3111,7 @@ struct GalaxyView: NSViewRepresentable {
     static func dismantleNSView(_ v: WKWebView, coordinator: Coordinator) {
         v.configuration.userContentController.removeScriptMessageHandler(forName: "galaxy")
         v.stopLoading()
+        coordinator.close()
         v.loadHTMLString("", baseURL: nil)
     }
 }
@@ -3380,7 +3512,7 @@ struct SettingsView: View {
                     model.refresh(draft.serviceID, minInterval: 0)
                     draft = CustomService()
                 }
-                .disabled(draft.name.isEmpty || draft.url.isEmpty || draft.valuePath.isEmpty)
+                .disabled(model.secretsState != .ready || draft.name.isEmpty || draft.url.isEmpty || draft.valuePath.isEmpty)
             } header: {
                 Text("직접 추가 (사용량 API가 있는 아무 서비스)")
             } footer: {
@@ -3391,7 +3523,20 @@ struct SettingsView: View {
             Section("일반") {
                 Toggle("Liquid Glass", isOn: $model.glassOn)
                 Toggle("로그인 시 자동 실행", isOn: Binding(get: { model.loginEnabled }, set: { model.setLogin($0) }))
-                Text("API 키는 이 맥의 ~/Library/Application Support/NotchIsland/secrets.json 에만 저장돼요 (나만 읽기 권한).")
+                if model.secretsState == .blocked {
+                    HStack {
+                        Text("키체인에서 API 키를 읽지 못했어요. 저장된 키는 그대로 있어요.").font(.caption).foregroundStyle(.orange)
+                        Spacer()
+                        Button("다시 시도") { model.loadSecrets() }
+                    }
+                } else if model.secretsSaveFailed {
+                    Text("키체인에 저장하지 못했어요. 앱을 끄면 방금 바꾼 키가 사라져요.").font(.caption).foregroundStyle(.orange)
+                }
+                if model.legacySecretsLeft {
+                    Text("예전 키 파일이 암호화되지 않은 채 남아 있어요. 필요한 키를 다시 넣은 뒤 직접 지워 주세요: ~/Library/Application Support/NotchIsland/secrets.json")
+                        .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                }
+                Text("API 키는 이 맥의 키체인에 암호화해서 저장돼요.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -3430,6 +3575,7 @@ struct SettingsView: View {
                     get: { model.apiKeys[id] ?? "" },
                     set: { model.apiKeys[id] = $0 }))
                     .onSubmit { model.refresh(id, minInterval: 0) }
+                    .disabled(model.secretsState != .ready)
                     .textFieldStyle(.roundedBorder)
             }
             if id == "Claude" && on && !model.claudeConnected {

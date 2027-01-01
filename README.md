@@ -30,7 +30,7 @@ Claude · Codex · Antigravity의 5시간/주간 한도와 초기화 시간을 �
 | Codex | 요금제, 5시간·주간 한도 | Codex 사용 기록 (`~/.codex/sessions`) | 없음 |
 | Antigravity | 요금제, 5시간·주간 한도 | 실행 중인 Antigravity 앱 | 없음 |
 | Obsidian (기본 꺼짐) | 노트 연결 그래프 | 지금 쓰는 보관함의 `.md` 파일 속 `[[링크]]` | 보관함이 데스크탑·문서 폴더에 있으면 1번 |
-| DeepSeek · OpenRouter · Kimi · SiliconFlow | API 잔액 | 직접 넣은 API 키 | 없음 |
+| DeepSeek · OpenRouter · Kimi · SiliconFlow | API 잔액 | 직접 넣은 API 키 | 업데이트 뒤 키체인 1번 |
 | 직접 추가 | 아무 숫자 | 사용량 API 주소 + JSON 경로 | 없음 |
 
 > Obsidian 카드는 사용량을 보여주는 카드가 아니에요. 노트 연결 그림이 보이고, 누르면 Obsidian이 열리는 바로가기예요. 그 밖의 기능은 없어요.
@@ -80,7 +80,8 @@ cd ai-usage-notch
   - Obsidian: 카드를 켰을 때만 보관함의 노트를 읽어요. 내용은 보내거나 저장하지 않고, 그림을 유지하려고 그래프에 나온 노트의 경로와 점 위치만 `~/Library/Application Support/NotchIsland/obsidian-graph.json`에 저장해요.
   - API 키 서비스: 넣은 키로 해당 서비스 주소에 직접 물어봐요.
   - YouTube Music: 내 맥의 Chrome에 열린 탭에서만 읽어요. 곡 제목은 로그에도 남기지 않아요.
-- API 키는 `~/Library/Application Support/NotchIsland/secrets.json`에 저장돼요 (본인만 읽기 권한).
+- API 키와 직접 추가한 서비스는 맥 **키체인**에 암호화해서 저장돼요. v0.5.8까지 쓰던 `secrets.json` 파일은 자동으로 키체인으로 옮긴 뒤 지워요.
+  - 정식 서명이 없는 앱이라, 업데이트한 뒤에는 맥이 키체인 허용을 다시 물을 수 있어요.
 - Claude Code 토큰이 만료되면, 앱이 Claude Code CLI에 아주 짧은 질문(Haiku, "ok")을 보내서 토큰을 갱신해요. 사용량이 아주 조금 들어요.
 - 로그: `~/Library/Logs/NotchIsland.log` (토큰·키는 기록하지 않아요)
 
